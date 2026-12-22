@@ -40,6 +40,21 @@ const productSchema = new mongoose.Schema(
     // separate from `attributes`, which is validated against the category definitions.
     categoryType: { type: String, trim: true, default: '' },
     specifications: { type: mongoose.Schema.Types.Mixed, default: undefined },
+    // ── Item type ───────────────────────────────────────────────────────────────────
+    // One product model for every kind of item. `itemType` decides which fields the form
+    // shows, which rules apply and how stock behaves (see config/itemTypeConfig.js).
+    // Products saved before item types existed read back as TILES through this default, and
+    // scripts/migrateItemTypes.js writes it to the stored documents.
+    itemType: {
+      type: String,
+      enum: ['TILES', 'SLAB', 'RAW_BLOCK', 'AAC_BLOCK', 'SANITARY', 'FITTINGS'],
+      default: 'TILES',
+    },
+    // Type-specific values from the item type config (stoneName, modelNo, pcsPerBox ...).
+    // Deliberately separate from `attributes`: that field is checked against the category's
+    // AttributeDefinition rows and drops any key those rows do not declare, so it cannot
+    // carry config-driven fields. Keep `attributes` as it is for the old category system.
+    itemAttributes: { type: mongoose.Schema.Types.Mixed, default: undefined },
     // Product Access: which companies may see this product and which details each sees.
     sharedWithAll: { type: Boolean, default: true },
     allowedCompanyCodes: { type: [String], default: undefined },

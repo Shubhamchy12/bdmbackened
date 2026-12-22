@@ -8,6 +8,9 @@
  *
  *   table      header row + rows below, cells mapped to columns by x (e.g. VARSO MRP list).
  *              A line that only fills the name column is joined to the next row (wrapped names).
+ *   codeTable  Code | Description | Dimension | Color | MRP with no name column (e.g. the
+ *              Parryware tabular list): one row per code, wrapped descriptions and merged
+ *              Color / MRP cells attached to their rows, section titles as the collection.
  *   cards      every product is a card: name, optional type, a small header (SIZE FINISH ...)
  *              and one value line under it (e.g. JK clearing stock).
  *   catalogue  a grid of cards keyed by "Cat. No. <code>" with a price below it
@@ -38,13 +41,37 @@ const isColourOnly = (t) => String(t).toUpperCase().split(/\s+/).filter(Boolean)
 const PRODUCT_NOUN = /\b(ewcs?|basins?|wash|cisterns?|urinals?|faucets?|mixers?|showers?|taps?|knobs?|couplings?|mirrors?|tanks?|bidets?|sinks?|covers?|plates?|valves?|spouts?|trays?|tiles?|closets?|pans?|wc)\b/i;
 
 // ── 1. Positioned text -> lines of cells ──────────────────────────────────────
+// A glyph the PDF gives no Unicode for. In supplier PDFs these are the typographic ligatures
+// (ti, tt, ft, tti), so "Compatible" arrives as "Compa?ble". The ligature itself is not in the
+// file, so it is put back from the spelling around it; "ti" is by far the most common.
+const LOST_GLYPH = '\uE000';
+const LIGATURE_FIXES = [
+  [/Vi\uE000oria/gi, (m) => `${m.slice(0, 2)}ttoria`], // Vittoria
+  [/ua\uE000r/gi, (m) => `${m.slice(0, 2)}ttr`], // Quattro
+  [/([aiu])\uE000ng/gi, '$1tting'], // Squatting, Fittings
+  [/u\uE000(on|er)/gi, 'utt$1'], // Button, Butter
+  [/a\uE000(?=e|[^a-z]|$)/gi, 'att'], // Matte, Matt-Black, Matt
+  [/o\uE000(?=\s|$)/gi, 'oft'], // Soft Close
+  [/(\d)\uE000/g, '$1'], // a unit mark after a number ("1.5?"): unknown, left out
+];
+export const repairLostGlyphs = (text) => {
+  let t = String(text ?? '');
+  if (!t.includes(LOST_GLYPH)) return t;
+  for (const [re, to] of LIGATURE_FIXES) t = t.replace(re, to);
+  return t.replace(/\uE000/g, 'ti');
+};
+
 async function readPositionedText(filePath) {
   const pdfParse = require('pdf-parse/lib/pdf-parse.js');
   const pages = [];
   const pagerender = async (page) => {
-    const tc = await page.getTextContent({ normalizeWhitespace: true });
+    // Whitespace is normalised here instead of by pdf.js, because pdf.js also turns a glyph
+    // with no Unicode mapping (\u0000, e.g. the "ti" / "tt" ligatures in the Parryware list)
+    // into a plain space, and then "Description" can no longer be told from "Descrip on".
+    const tc = await page.getTextContent({ normalizeWhitespace: false });
     const items = tc.items
-      .filter((it) => it.str && it.str.trim())
+      .map((it) => ({ ...it, str: String(it.str || '').replace(/\u0000/g, LOST_GLYPH).replace(/\s/g, ' ') }))
+      .filter((it) => it.str.trim())
       .map((it) => ({ s: it.str, x: it.transform[4], y: it.transform[5], w: it.width || 0 }));
     pages.push(items);
     return '';
@@ -74,7 +101,7 @@ function toLines(pages) {
           cells.push({ text: it.s, x: it.x, end: it.x + it.w });
         }
       }
-      const clean = cells.map((c) => ({ ...c, text: c.text.replace(/\s+/g, ' ').trim() })).filter((c) => c.text);
+      const clean = cells.map((c) => ({ ...c, text: repairLostGlyphs(c.text).replace(/\s+/g, ' ').trim() })).filter((c) => c.text);
       if (clean.length) lines.push({ page: pageIndex, y: r.y, cells: clean, text: clean.map((c) => c.text).join(' ') });
     }
   });
@@ -110,6 +137,9 @@ const finishFromName = (name) => {
   return FINISH_WORDS.find((w) => up.includes(` ${w} `)) || '';
 };
 
+// Columns that only take the cells printed under their own header.
+const OVERLAP_ONLY = new Set(['godown']);
+
 // ── 2a. Table strategy ────────────────────────────────────────────────────────
 function tableStrategy(lines, mapHeader, boiler) {
   let cols = null;
@@ -119,14 +149,25 @@ function tableStrategy(lines, mapHeader, boiler) {
     if (boiler.has(l.text.toLowerCase())) continue;
     const keys = l.cells.map((c) => mapHeader(c.text));
     if (keys.includes('name') && keys.filter(Boolean).length >= 2) {
-      cols = l.cells.map((c, i) => ({ key: keys[i], x: c.x })).filter((c) => c.key);
+      // A header the import does not know (e.g. "Rampura", "GODOWN") is kept as an empty
+      // column, so its values stay in it instead of being glued onto the nearest known column
+      // ("FB-02 BDM-1" as the code, "15 MM BDM" as the thickness). Short fragments such as
+      // "(Rs)" next to a known header are not columns of their own.
+      cols = l.cells.map((c, i) => ({ key: keys[i], x: c.x, end: c.end, text: c.text }))
+        .filter((c, i, all) => c.key || (/[a-z]{3}/i.test(c.text) && !all.some((o) => o.key && Math.abs(o.x - c.x) < 25)));
       pendingName = '';
       continue;
     }
     if (!cols) continue;
     const obj = {};
     for (const c of l.cells) {
-      const col = nearestColumn(cols, c.x, 160);
+      const cellEnd = c.end ?? c.x;
+      // An unknown column only keeps a cell printed under its own header; anything else goes
+      // to the nearest known column as before (left-aligned names start beside "GODOWN").
+      // GODOWN is read the same way: a narrow column the names start right beside.
+      const own = cols.find((k) => (!k.key || OVERLAP_ONLY.has(k.key)) && c.x < k.end && cellEnd > k.x);
+      if (own) { if (own.key) obj[own.key] = obj[own.key] ? `${obj[own.key]} ${c.text}` : c.text; continue; }
+      const col = nearestColumn(cols.filter((k) => k.key && !OVERLAP_ONLY.has(k.key)), c.x, 160);
       if (!col) continue;
       obj[col.key] = obj[col.key] ? `${obj[col.key]} ${c.text}` : c.text;
     }
@@ -142,6 +183,199 @@ function tableStrategy(lines, mapHeader, boiler) {
     rows.push(obj);
   }
   return rows;
+}
+
+// ── 2a'. Code table strategy ──────────────────────────────────────────────────
+// A price list whose header is Code | Description | Dimension | Color | MRP (e.g. the
+// Parryware tabular list): no "Product Name" column, so the table strategy never starts.
+// Every row is anchored on its catalogue code, and the other cells are attached to rows:
+//   - a cell level with a code (within ALIGN) belongs to that row;
+//   - description text above/below the code line is the same row's wrapped description;
+//   - a Color / Dimension / MRP cell between rows is a merged cell: it fills every row of
+//     its block that has no value of its own (Color "Matte Black" for four codes, one MRP
+//     for two codes);
+//   - an all-capitals line with no code ("QUATTRO COLLECTION (MATTE BLACK)") starts a new
+//     block and is kept as the rows' collection.
+// It only runs when a header line has a code column, a price column and a description or
+// name column, so PDFs the other strategies already read are not affected.
+const PRICE_KEYS = ['mrp', 'retail_rate', 'dealer_rate', 'purchase_rate'];
+const CODE_TOKEN = /^(?=[A-Z0-9#*./-]*\d)[A-Z0-9][A-Z0-9./-]{3,}[#*]*$/;
+const ALIGN = 4; // points: same printed row
+const WRAP = 18; // points: a wrapped description line is at most this far from its code
+const MARGIN_SKIP = /^(\*+|ref\.?|page\s*no\.?|catalogue|s\.?\s*no\.?|sr\.?\s*no\.?|\d{1,4})$/i;
+const isHeading = (l) => /[A-Z]{3}/.test(l.text) && !/[a-z]/.test(l.text) && !PRICE_CELL.test(l.text.replace(/\/-/g, ''));
+const cleanPrice = (s) => price(String(s).replace(/\/-/g, ''));
+
+function codeTableStrategy(lines, mapHeader, boiler) {
+  const out = [];
+  // Split into blocks: from one header line to the next (normally one per page).
+  const blocks = [];
+  let current = null;
+  let titleAbove = { page: -1, text: '' }; // a section title printed above the page's header row
+  let lastSection = ''; // a page without its own title continues the previous page's section
+  for (const l of lines) {
+    const keys = l.cells.map((c) => mapHeader(c.text));
+    const isHeader = keys.includes('code') && keys.some((k) => PRICE_KEYS.includes(k)) && (keys.includes('description') || keys.includes('name'));
+    if (isHeader) {
+      const cols = l.cells.map((c, i) => ({ key: keys[i], x: c.x, end: c.end })).filter((c) => c.key);
+      if (current?.lastSection) lastSection = current.lastSection;
+      const startSection = titleAbove.page === l.page ? titleAbove.text : lastSection;
+      current = { page: l.page, headerY: l.y, cols, lines: [], startSection, lastSection: startSection };
+      blocks.push(current);
+      continue;
+    }
+    if (current && l.page !== current.page) { lastSection = current.lastSection; current = null; } // a page without a header is not this table
+    if (!current) { if (isHeading(l) && !boiler.has(l.text.toLowerCase())) titleAbove = { page: l.page, text: l.text.replace(/\s+/g, ' ').trim() }; continue; }
+    if (!boiler.has(l.text.toLowerCase())) {
+      current.lines.push(l);
+      if (isHeading(l) && !l.cells.some((c) => CODE_TOKEN.test(c.text))) current.lastSection = l.text.replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  for (const block of blocks) {
+    const { cols } = block;
+    const codeCol = cols.find((c) => c.key === 'code');
+    const textKey = cols.some((c) => c.key === 'name') ? 'name' : 'description';
+    // A data cell belongs to the header it overlaps most, else to the nearest header edge.
+    const columnOf = (cell) => {
+      let best = null; let bestScore = -Infinity;
+      for (const c of cols) {
+        const overlap = Math.min(cell.end, c.end) - Math.max(cell.x, c.x);
+        const score = overlap > 0 ? overlap : -Math.min(Math.abs(cell.x - c.end), Math.abs(cell.end - c.x), Math.abs(cell.x - c.x));
+        if (score > bestScore) { bestScore = score; best = c; }
+      }
+      return best;
+    };
+
+    // Pass 1: rows (one per code), section headings, and the other cells with their y.
+    const rows = [];
+    const loose = []; // { key, text, y }
+    const notes = []; // margin text such as "Coming Soon"
+    let section = block.startSection || '';
+    let sectionNo = 0;
+    for (const l of block.lines) {
+      const codeCell = l.cells.find((c) => c.end <= codeCol.end + 45 && c.x >= codeCol.x - 25 && CODE_TOKEN.test(c.text));
+      if (!codeCell && isHeading(l)) { section = l.text.replace(/\s+/g, ' ').trim(); sectionNo += 1; continue; }
+      if (codeCell) rows.push({ y: l.y, section, sectionNo, code: codeCell.text.replace(/[#*]+$/, ''), values: {}, text: [] });
+      for (const cell of l.cells) {
+        if (cell === codeCell) continue;
+        if (cell.end < codeCol.x - 2) { // left margin (page no., "Coming Soon")
+          if (!MARGIN_SKIP.test(cell.text)) notes.push({ text: cell.text, y: l.y, sectionNo });
+          continue;
+        }
+        const col = columnOf(cell);
+        if (!col) continue;
+        // Text printed right after the code ("Mirror", "Standard") sits nearer the Code header
+        // than the centred Description header; it is description, never a second code.
+        const key = col.key === 'code' || col.key === textKey ? textKey : col.key;
+        loose.push({ key, text: cell.text, y: l.y, sectionNo });
+      }
+    }
+    if (!rows.length) continue;
+    const nearestRow = (y, sectionNo, filter = () => true) => {
+      let best = null; let bestD = Infinity;
+      for (const r of rows) {
+        if (r.sectionNo !== sectionNo || !filter(r)) continue;
+        const d = Math.abs(r.y - y);
+        if (d < bestD) { bestD = d; best = r; }
+      }
+      return { row: best, d: bestD };
+    };
+
+    // Pass 2: description text joins its nearest code row (wrapped lines, compatibility notes).
+    // A footnote ("#For more info, Refer to …", "*To be purchased separately …") is not part of a name.
+    const textPieces = loose.filter((p) => p.key === textKey && !/^[#*]/.test(p.text));
+    const twoNearest = (y, sectionNo) => rows.filter((r) => r.sectionNo === sectionNo)
+      .map((r) => ({ r, d: Math.abs(r.y - y) })).sort((a, b) => a.d - b.d).slice(0, 2);
+    // Level pieces first, so "has its own description" is known before merged cells are shared.
+    for (const piece of textPieces) {
+      const [a] = twoNearest(piece.y, piece.sectionNo);
+      if (a && a.d <= ALIGN) { a.r.text.push(piece); a.r.ownText = true; piece.done = true; }
+    }
+    for (const piece of textPieces.filter((p) => !p.done)) {
+      const [a, b] = twoNearest(piece.y, piece.sectionNo);
+      if (!a || a.d > WRAP) continue;
+      a.r.text.push(piece);
+      // Printed exactly between two codes that have no description of their own: a merged cell
+      // ("Pillar Cock" for the body G5001A1 and the trim T5001A1). Both get it.
+      if (b && b.d <= WRAP && b.d - a.d <= 2 && !a.r.ownText && !b.r.ownText) b.r.text.push(piece);
+    }
+    // A description written once, level with the middle row of a group ("Europa (Steel
+    // Enamelled)" for three bath sizes): the rows just above and below it, the same distance
+    // away and with nothing of their own, share it. Nothing else is copied from a neighbour.
+    const inSection = (r) => rows.filter((o) => o.sectionNo === r.sectionNo).sort((p, q) => q.y - p.y);
+    for (const r of rows) {
+      if (!r.ownText) continue;
+      const list = inSection(r);
+      const i = list.indexOf(r);
+      const above = list[i - 1]; const below = list[i + 1];
+      if (!above || !below || above.text.length || below.text.length) continue;
+      const da = above.y - r.y; const db = r.y - below.y;
+      if (da <= WRAP && db <= WRAP && Math.abs(da - db) <= 3) {
+        const shared = r.text.filter((p) => Math.abs(p.y - r.y) <= ALIGN);
+        above.text = shared.map((p) => ({ ...p })); below.text = shared.map((p) => ({ ...p }));
+      }
+    }
+    for (const note of notes) {
+      const { row, d } = nearestRow(note.y, note.sectionNo);
+      if (row && d <= WRAP) row.note = row.note ? `${row.note} ${note.text}` : note.text;
+    }
+
+    // Pass 3: every other column. Level cells first, then merged cells fill the rest of their block.
+    for (const key of [...new Set(loose.map((p) => p.key))].filter((k) => k !== textKey)) {
+      const pieces = loose.filter((p) => p.key === key).sort((a, b) => b.y - a.y);
+      // A label written on two lines ("Deep" / "Rose Gold") is one cell: join pieces that are
+      // close together when at least one of them is not level with a code.
+      const merged = [];
+      for (const p of pieces) {
+        const last = merged[merged.length - 1];
+        const unaligned = (q) => nearestRow(q.y, q.sectionNo).d > ALIGN - 1;
+        if (last && last.sectionNo === p.sectionNo && last.lastY - p.y <= 12 && !PRICE_KEYS.includes(key) && key !== 'size' && (unaligned(last) || unaligned(p))) {
+          last.text = `${last.text} ${p.text}`; last.y = (last.y + p.y) / 2; last.lastY = p.y;
+        } else merged.push({ ...p, lastY: p.y });
+      }
+      // Labels (colour, finish ...): each row takes the nearest label of its section. That is
+      // right both for one colour per row and for one "Matte Black" written once for a group.
+      if (!PRICE_KEYS.includes(key) && key !== 'size') {
+        for (const r of rows) {
+          let best = null; let bestD = Infinity;
+          for (const p of merged) { if (p.sectionNo === r.sectionNo && Math.abs(p.y - r.y) < bestD) { bestD = Math.abs(p.y - r.y); best = p; } }
+          if (best) r.values[key] = best.text;
+        }
+        continue;
+      }
+      const spare = [];
+      for (const p of merged) {
+        const { row, d } = nearestRow(p.y, p.sectionNo, (r) => r.values[key] === undefined);
+        if (row && d <= ALIGN) row.values[key] = p.text; else spare.push(p);
+      }
+      // Merged cells: each row still without a value takes the nearest spare cell of its
+      // block, unless a row that has its own value sits between them.
+      for (const r of rows) {
+        if (r.values[key] !== undefined) continue;
+        let best = null; let bestD = Infinity;
+        for (const p of spare) {
+          if (p.sectionNo !== r.sectionNo) continue;
+          const lo = Math.min(p.y, r.y); const hi = Math.max(p.y, r.y);
+          const blocked = rows.some((o) => o !== r && o.sectionNo === r.sectionNo && o.y > lo && o.y < hi && o.values[key] !== undefined && !o.fromSpare?.[key]);
+          const d = Math.abs(p.y - r.y);
+          if (!blocked && d < bestD) { bestD = d; best = p; }
+        }
+        // A merged price/size covers its neighbouring rows only.
+        if (best && bestD <= WRAP) { r.values[key] = best.text; r.fromSpare = { ...(r.fromSpare || {}), [key]: true }; }
+      }
+    }
+
+    for (const r of rows) {
+      const text = r.text.sort((a, b) => b.y - a.y).map((p) => p.text).join(' ').replace(/\s+/g, ' ').replace(/\*+$/, '').trim();
+      const obj = { code: r.code, name: text || r.code };
+      for (const [k, v] of Object.entries(r.values)) obj[k] = PRICE_KEYS.includes(k) ? cleanPrice(v) : v.replace(/\s+/g, ' ').trim();
+      if (r.section) obj.collection = r.section;
+      if (r.note) obj.description = r.note;
+      out.push(obj);
+    }
+  }
+  return out;
 }
 
 // ── 2b. Card strategy (header + one value line per product) ───────────────────
@@ -328,6 +562,7 @@ export async function pdfToRows(filePath, { headerToFieldKey }) {
   const boiler = boilerplateSet(lines, numPages);
   const candidates = [
     { layout: 'table', rows: tableStrategy(lines, headerToFieldKey, boiler) },
+    { layout: 'codeTable', rows: codeTableStrategy(lines, headerToFieldKey, boiler) },
     { layout: 'cards', rows: cardStrategy(lines, headerToFieldKey, boiler) },
     { layout: 'catalogue', rows: catalogueStrategy(lines) },
     { layout: 'showcase', rows: showcaseStrategy(lines) },
@@ -339,5 +574,7 @@ export async function pdfToRows(filePath, { headerToFieldKey }) {
 
   const keys = [...new Set(best.rows.flatMap((r) => Object.keys(r)))];
   const ordered = ['name', ...keys.filter((k) => k !== 'name')];
-  return { layout: best.layout, rows: [ordered, ...best.rows.map((r) => ordered.map((k) => r[k] ?? ''))] };
+  // Text of the first pages, for naming the company the price list belongs to.
+  const textSample = lines.filter((l) => l.page < 3).map((l) => l.text).join('\n').slice(0, 20000);
+  return { layout: best.layout, rows: [ordered, ...best.rows.map((r) => ordered.map((k) => r[k] ?? ''))], textSample };
 }

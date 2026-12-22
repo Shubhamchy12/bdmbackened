@@ -977,7 +977,7 @@ router.post('/import/parse', canCreateProduct, (req, res) => {
       }
       if (!file) return res.status(400).json({ success: false, message: 'No file uploaded (field: "file").' });
       const ext = path.extname(file.originalname).toLowerCase();
-      const parsed = await parseImportFile(file.path, ext);
+      const parsed = await parseImportFile(file.path, ext, { fileName: file.originalname });
       return res.json({
         success: true,
         message: `${parsed.rows.length} row(s) read from ${file.originalname}.`,
@@ -995,11 +995,12 @@ router.post('/import/parse', canCreateProduct, (req, res) => {
 
 router.post('/import/save', canCreateProduct, async (req, res) => {
   try {
-    const { rows, defaultCategory, createBrands = true } = req.body || {};
+    const { rows, defaultCategory, createBrands = true, defaultBrand } = req.body || {};
     const result = await importProductRows(rows, {
       userId: req.user._id,
       defaultCategory: defaultCategory || undefined,
       createBrands: createBrands !== false,
+      defaultBrand: typeof defaultBrand === 'string' ? defaultBrand.trim().slice(0, 120) : '',
     });
     return res.json({
       success: true,

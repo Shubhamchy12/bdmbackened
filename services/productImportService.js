@@ -29,7 +29,9 @@ export const IMPORT_FIELDS = [
   { key: 'code', label: 'Product Code', type: 'text' },
   { key: 'category', label: 'Category', type: 'text' },
   { key: 'subcategory', label: 'Subcategory', type: 'text' },
-  { key: 'brand', label: 'Brand', type: 'text' },
+  // The company a product belongs to (BDM TILES, Parryware, JK ...). Stored as the product's brand.
+  { key: 'brand', label: 'Company (Brand)', type: 'text' },
+  { key: 'manufacturer', label: 'Manufacturer', type: 'text' },
   { key: 'size', label: 'Size', type: 'text' },
   { key: 'thickness', label: 'Thickness', type: 'text' },
   { key: 'surface', label: 'Surface', type: 'text' },
@@ -66,8 +68,11 @@ const ALIASES = {
   code: ['bdmcode', 'productcode', 'code', 'itemcode', 'sku', 'articlecode'],
   category: ['category', 'productcategory', 'itemgroup', 'group'],
   subcategory: ['subcategory', 'subgroup'],
-  brand: ['brand', 'productbrand', 'company', 'make'],
-  size: ['size', 'tilesize', 'dimension', 'dimensions'],
+  brand: ['brand', 'productbrand', 'company', 'companyname', 'make'],
+  manufacturer: ['manufacturer', 'madeby'],
+  // Read for company detection only (see detectCompanies); never saved as a column.
+  godown: ['godown'],
+  size: ['size', 'tilesize', 'dimension', 'dimensions', 'dimensionmm', 'dimensionsmm', 'sizemm', 'sizeinmm'],
   thickness: ['thickness'],
   surface: ['surface'],
   finish: ['finish'],
@@ -92,8 +97,9 @@ const ALIASES = {
   reorder_level: ['reorderlevel', 'reorder'],
   status: ['status'],
 };
-// Known columns deliberately ignored: per-sqft prices are derived, location/godown are rack data.
-const IGNORED = new Set(['location', 'godown', 'dpsqft', 'mrpsqft', 'srno', 'sno', 'slno']);
+// Known columns deliberately ignored: per-sqft prices are derived, location is rack data.
+// GODOWN is read (it can name the company, e.g. BDM / JK / UC) but it is not saved.
+const IGNORED = new Set(['location', 'dpsqft', 'mrpsqft', 'srno', 'sno', 'slno']);
 const HEADER_LOOKUP = new Map();
 for (const [key, list] of Object.entries(ALIASES)) for (const a of list) if (!HEADER_LOOKUP.has(a)) HEADER_LOOKUP.set(a, key);
 
@@ -176,17 +182,92 @@ const PDF_LAYOUT_LABEL = { table: 'a price table', cards: 'one product card per 
 
 // PDFs have no sheet rows, so "_row" is the product's position in the PDF (1 = first product).
 const readPdf = async (filePath) => {
-  const { rows, layout } = await pdfToRows(filePath, { headerToFieldKey });
+  const { rows, layout, textSample } = await pdfToRows(filePath, { headerToFieldKey });
   const matrix = rows.map((cells, i) => ({ rowNumber: i, cells }));
   matrix.layout = layout;
+  matrix.textSample = textSample || '';
   return matrix;
 };
+
+// ── Company detection ─────────────────────────────────────────────────────────
+// Every imported product belongs to one company, stored as its brand (BDM TILES, Parryware,
+// JK ...). Where it comes from, in this order:
+//   1. a GODOWN column holding short company codes (the BDM code sheet: BDM / JK / UC). Then
+//      that sheet's BRAND column (BISHNOI, CREANZA ...) is kept as the manufacturer.
+//   2. the row's own Brand / Company column.
+//   3. the file: a company named in the file name or in the PDF text (Parryware price list).
+// Rows still without one are reported; the user picks the company in the preview. Nothing is
+// guessed from anything else.
+const KNOWN_MAKERS = ['Parryware', 'Kajaria', 'Somany', 'Johnson', 'Jaquar', 'Cera', 'Hindware', 'Nitco', 'Simpolo', 'Varmora',
+  'Orientbell', 'Asian Granito', 'Kohler', 'Grohe', 'Roca', 'American Standard', 'Toto', 'Hettich', 'Ashirvad', 'Astral',
+  'Supreme', 'Finolex', 'Asian Paints', 'Berger', 'Nerolac', 'UltraTech', 'Ambuja', 'Bishnoi', 'Creanza', 'Croma', 'Motto'];
+const wordRe = (name) => new RegExp(`(^|[^a-z0-9])${escapeRegexText(name)}([^a-z0-9]|$)`, 'i');
+function escapeRegexText(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+
+/** "BDM" -> "BDM TILES" when the brand list has exactly one name starting with it; exact names win. */
+export function resolveCompanyName(value, brandNames) {
+  const v = String(value ?? '').trim();
+  if (!v) return '';
+  const exact = brandNames.find((n) => n.toLowerCase() === v.toLowerCase());
+  if (exact) return exact;
+  const starts = brandNames.filter((n) => n.toLowerCase().startsWith(`${v.toLowerCase()} `));
+  return starts.length === 1 ? starts[0] : v;
+}
+
+export function detectCompanies(rows, { fileName = '', textSample = '', brandNames = [] } = {}) {
+  const summary = { source: 'none', fileCompany: '', fileCompanyFrom: '', companies: [], withoutCompany: 0, manufacturerFromBrand: false };
+  // 1. GODOWN as the company code column.
+  const godowns = rows.map((r) => String(r.godown ?? '').trim()).filter(Boolean);
+  const distinct = [...new Set(godowns.map((g) => g.toUpperCase()))];
+  const codeLike = godowns.filter((g) => /^[A-Z]{2,6}$/i.test(g)).length;
+  const godownIsCompany = godowns.length >= Math.max(3, rows.length * 0.5) && codeLike >= godowns.length * 0.8 && distinct.length <= 12;
+  if (godownIsCompany) {
+    summary.source = 'godown';
+    summary.manufacturerFromBrand = rows.some((r) => r.brand);
+    for (const r of rows) {
+      const g = String(r.godown ?? '').trim();
+      if (r.brand && !r.manufacturer) r.manufacturer = r.brand;
+      r.brand = g ? resolveCompanyName(g, brandNames) : '';
+    }
+  } else if (rows.some((r) => r.brand)) {
+    summary.source = 'column';
+    for (const r of rows) if (r.brand) r.brand = resolveCompanyName(r.brand, brandNames);
+  }
+  // 3. The file names one company: used for every row that has none.
+  const candidates = [...new Set([...brandNames, ...KNOWN_MAKERS])];
+  const base = String(fileName).replace(/\.[a-z0-9]+$/i, '').replace(/[_]+/g, ' ');
+  const inName = candidates.filter((n) => n.length >= 3 && wordRe(n).test(base));
+  let fileCompany = ''; let from = '';
+  if (inName.length) { fileCompany = inName.sort((a, b) => b.length - a.length)[0]; from = 'file name'; }
+  // The text is only searched when the rows name no company at all: in a sheet with its own
+  // company column the text also holds manufacturer names (BISHNOI ...), which are not the company.
+  else if (textSample && summary.source === 'none') {
+    const counts = candidates.map((n) => ({ n, c: (textSample.match(new RegExp(wordRe(n).source, 'gi')) || []).length })).filter((x) => x.c > 0 && x.n.length >= 3);
+    counts.sort((a, b) => b.c - a.c);
+    if (counts.length && (counts.length === 1 || counts[0].c >= counts[1].c * 2)) { fileCompany = counts[0].n; from = 'PDF text'; }
+  }
+  if (fileCompany) {
+    fileCompany = resolveCompanyName(fileCompany, brandNames);
+    summary.fileCompany = fileCompany; summary.fileCompanyFrom = from;
+    let filled = 0;
+    for (const r of rows) if (!r.brand) { r.brand = fileCompany; filled++; }
+    if (filled) summary.source = summary.source === 'none' ? 'file' : `${summary.source}+file`;
+  }
+  const byCompany = new Map();
+  for (const r of rows) {
+    if (!r.brand) { summary.withoutCompany++; continue; }
+    byCompany.set(r.brand, (byCompany.get(r.brand) || 0) + 1);
+  }
+  const known = new Set(brandNames.map((n) => n.toLowerCase()));
+  summary.companies = [...byCompany].map(([name, count]) => ({ name, rows: count, exists: known.has(name.toLowerCase()) })).sort((a, b) => b.rows - a.rows);
+  return summary;
+}
 
 /**
  * Parses an uploaded import file. Returns
  *   { rows: [{ _row, name, code, ... }], matchedFields: [...], ignoredHeaders: [...], warning }
  */
-export async function parseImportFile(filePath, ext) {
+export async function parseImportFile(filePath, ext, { fileName = '' } = {}) {
   let matrix;
   try {
     if (ext === '.xlsx') matrix = await readXlsx(filePath);
@@ -234,12 +315,18 @@ export async function parseImportFile(filePath, ext) {
     throw Object.assign(new Error(`The file has ${rows.length} rows. Import at most ${MAX_IMPORT_ROWS} at a time.`), { status: 400 });
   }
 
-  const matchedFields = [...new Set(colKeys.filter(Boolean))];
+  const brandNames = (await Brand.find({}).select('name').lean()).map((b) => b.name.trim()).filter(Boolean);
+  const company = detectCompanies(rows, { fileName, textSample: matrix.textSample || '', brandNames });
+  for (const r of rows) delete r.godown; // read for detection only
+  const matchedFields = [...new Set(colKeys.filter((k) => k && k !== 'godown'))];
   if (matchedFields.includes('surface') && !matchedFields.includes('finish')) matchedFields.push('finish');
+  // The company column is always shown, so the user sees which company every row goes to.
+  if (!matchedFields.includes('brand')) matchedFields.push('brand');
+  if (company.manufacturerFromBrand && !matchedFields.includes('manufacturer')) matchedFields.push('manufacturer');
   const warning = ext === '.pdf'
-    ? `Read as ${PDF_LAYOUT_LABEL[matrix.layout] || 'a PDF'}. PDFs carry no columns, so check names, sizes and prices in the preview before saving. Brand is not in most supplier PDFs: add the Brand column and fill it if needed.`
+    ? `Read as ${PDF_LAYOUT_LABEL[matrix.layout] || 'a PDF'}. PDFs carry no columns, so check names, sizes and prices in the preview before saving.`
     : '';
-  return { rows, matchedFields, ignoredHeaders, warning };
+  return { rows, matchedFields, ignoredHeaders, warning, company };
 }
 
 // ── Save ──────────────────────────────────────────────────────────────────────
@@ -268,7 +355,7 @@ const nextCodeFactory = async () => {
  * Returns { total, imported, errors: [{ row, field, message }], importedItems }.
  * Rows are independent: one bad row never blocks the rest (no transaction, by design).
  */
-export async function importProductRows(rows, { userId, defaultCategory, createBrands = true } = {}) {
+export async function importProductRows(rows, { userId, defaultCategory, createBrands = true, defaultBrand = '' } = {}) {
   if (!Array.isArray(rows) || !rows.length) throw Object.assign(new Error('No rows to import.'), { status: 400 });
   if (rows.length > MAX_IMPORT_ROWS) throw Object.assign(new Error(`Import at most ${MAX_IMPORT_ROWS} rows at a time.`), { status: 400 });
 
@@ -291,6 +378,30 @@ export async function importProductRows(rows, { userId, defaultCategory, createB
   if (defaultCategory && !fallbackCategory) throw Object.assign(new Error('The selected category no longer exists.'), { status: 400 });
   // No category chosen: use the Tiles department so a sheet without a Category column still imports.
   if (!fallbackCategory) fallbackCategory = await Category.findOne({ systemKey: 'tiles' }).select('_id name level status').lean();
+  // A database where the departments were never seeded has no Tiles department, and then every
+  // row without a Category cell failed. Category is required on Product, so instead of asking the
+  // user to pick one, use a top-level "Tiles" category if there is one, or create the Tiles
+  // department once (the same name and systemKey scripts/seedVerticalTaxonomy.js gives it).
+  // Only done when a row actually needs it.
+  let fallbackResolved = Boolean(fallbackCategory);
+  const tilesFallback = async () => {
+    if (fallbackResolved) return fallbackCategory;
+    fallbackResolved = true;
+    const byName = await Category.findOne({ parent: null, name: /^tiles$/i }).select('_id name level status').lean();
+    if (byName) { fallbackCategory = byName; return fallbackCategory; }
+    try {
+      fallbackCategory = await Category.findOneAndUpdate(
+        { systemKey: 'tiles' },
+        { $setOnInsert: { name: 'Tiles', slug: 'tiles', systemKey: 'tiles', parent: null, level: 1, status: 'active', createdBy: userId } },
+        { upsert: true, new: true, projection: { _id: 1, name: 1, level: 1, status: 1 } },
+      ).lean();
+    } catch (error) {
+      // Another import created it at the same moment.
+      fallbackCategory = await Category.findOne({ $or: [{ systemKey: 'tiles' }, { parent: null, name: /^tiles$/i }] }).select('_id name level status').lean();
+      if (!fallbackCategory) throw error;
+    }
+    return fallbackCategory;
+  };
 
   const brandCache = new Map((await Brand.find({}).select('_id name').lean()).map((b) => [b.name.trim().toLowerCase(), b._id]));
   const { used: usedCodes, next: nextCode } = await nextCodeFactory();
@@ -335,8 +446,8 @@ export async function importProductRows(rows, { userId, defaultCategory, createB
     // 5. Category (required): the row's own value, otherwise the selected default.
     let categoryId = null;
     if (r.category) categoryId = resolveCategory(r.category, 'category', rowNo);
-    else if (fallbackCategory) categoryId = fallbackCategory._id;
-    else { pushError(rowNo, 'category', 'No category given and the Tiles department was not found. Fill the Category cell or select a default category.'); continue; }
+    else if (await tilesFallback()) categoryId = fallbackCategory._id;
+    else { pushError(rowNo, 'category', 'No category given and the Tiles department could not be created. Fill the Category cell or select a default category.'); continue; }
     if (!categoryId) continue;
 
     let subcategoryId;
@@ -351,8 +462,11 @@ export async function importProductRows(rows, { userId, defaultCategory, createB
       productCode = nextCode();
     }
 
-    // 7. Brand: find or (optionally) create, cached per upload. Brands are a flat list, so
-    //    creating one from text cannot disturb the category tree.
+    // 7. Company (brand): find or (optionally) create, cached per upload. Brands are a flat
+    //    list, so creating one from text cannot disturb the category tree. Every product
+    //    belongs to a company: the row's own, else the one picked for the whole file.
+    if (!r.brand && defaultBrand) r.brand = defaultBrand;
+    if (!r.brand) { pushError(rowNo, 'brand', 'Company is missing. Fill the Company (Brand) cell or pick the company for the file.'); continue; }
     let brandId;
     if (r.brand) {
       const key = r.brand.toLowerCase();
@@ -372,6 +486,7 @@ export async function importProductRows(rows, { userId, defaultCategory, createB
       category: categoryId,
       subcategory: subcategoryId,
       brand: brandId,
+      manufacturer: r.manufacturer || '',
       tileSize: r.size || '',
       thickness: r.thickness || '',
       surface: r.surface || '',
