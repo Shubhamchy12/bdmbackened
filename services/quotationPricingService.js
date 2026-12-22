@@ -65,6 +65,8 @@ export async function priceQuotation(data, dealer, branchId, session = null, exi
     branchId, ...quotationContext(data, dealer), pricingDate: data.quotationDate || new Date(),
     items: data.items, freightCharges: data.freightCharges, loadingCharges: data.loadingCharges,
     installationCharges: data.installationCharges, otherCharges: data.otherCharges,
+    quotationDiscountPercent: data.discountPercent || 0,
+    maxStaffDiscountPercent: options.maxStaffDiscountPercent ?? null,
     existingApprovalReasons: existingReasons, preserveSnapshots: Boolean(options.preserveSnapshots),
     preserveBelowMinimumApprovals: Boolean(options.preserveBelowMinimumApprovals), requireItemUnit: true, session,
   });

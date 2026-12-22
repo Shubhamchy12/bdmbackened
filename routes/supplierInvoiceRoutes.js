@@ -464,4 +464,27 @@ router.patch('/:id/verify', requirePermission('invoice'), async (req, res) => {
   finally { await session.endSession(); }
 });
 
+// Cancel an invoice that was never verified (for example one that failed the
+// three-way match). Nothing is posted to the supplier ledger before verification, so
+// cancelling only releases the linked GRNs: they drop out of the "used" list because
+// every GRN lookup ignores cancelled invoices.
+router.patch('/:id/cancel', requirePermission('invoice'), async (req, res) => {
+  try {
+    const reason = String(req.body?.reason || '').trim();
+    if (!reason) throw invoiceError(422, 'Enter a reason for cancelling this invoice.');
+    const invoice = await SupplierInvoice.findOne({ _id: req.params.id, branch: req.branchScope });
+    if (!invoice) throw invoiceError(404, 'Supplier invoice not found.');
+    if (invoice.status === 'cancelled') {
+      return res.json({ success: true, message: 'Supplier invoice is already cancelled.', data: invoice });
+    }
+    if (!['draft', 'pending_verification'].includes(invoice.status)) {
+      throw invoiceError(409, `A ${invoice.status} invoice cannot be cancelled. Raise a debit note instead.`);
+    }
+    invoice.status = 'cancelled';
+    invoice.remarks = [invoice.remarks, `Cancelled: ${reason}`].filter(Boolean).join(' | ');
+    await invoice.save();
+    return res.json({ success: true, message: 'Supplier invoice cancelled. Its GRNs can be invoiced again.', data: invoice });
+  } catch (error) { return sendError(res, error); }
+});
+
 export default router;

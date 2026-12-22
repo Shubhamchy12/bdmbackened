@@ -39,6 +39,28 @@ const REQUEST_TIMEOUT_MS = 6000;
  * first thing to do after setting a key is confirm the response mapping.
  */
 const PROVIDERS = {
+  // OpenStreetMap's Nominatim. No key. Usage policy: at most 1 request per second, an
+  // identifying User-Agent, and results cached. All three are enforced in this file.
+  // https://operations.osmfoundation.org/policies/nominatim/
+  nominatim: {
+    keyless: true,
+    build: ({ lat, lng }) =>
+      `${String(process.env.NOMINATIM_URL || 'https://nominatim.openstreetmap.org').replace(/\/+$/, '')}/reverse?format=jsonv2&lat=${lat}&lon=${lng}&zoom=18&addressdetails=1`,
+    headers: () => ({
+      'User-Agent': `BDMTILES-ERP/1.0 (${process.env.NOMINATIM_EMAIL || 'field-sales'})`,
+      'Accept-Language': 'en',
+    }),
+    read: (body) => String(body?.display_name || ''),
+    detail: (body) => {
+      const a = body?.address || {};
+      return {
+        address: String(body?.display_name || ''),
+        pincode: String(a.postcode || '').replace(/\s+/g, ''),
+        city: String(a.city || a.town || a.village || a.suburb || a.county || ''),
+        state: String(a.state || ''),
+      };
+    },
+  },
   tencent: {
     build: ({ lat, lng }, key) =>
       `https://apis.map.qq.com/ws/geocoder/v1/?location=${lat},${lng}&key=${key}&get_poi=0`,
@@ -67,7 +89,22 @@ const PROVIDERS = {
 };
 
 const provider = PROVIDERS[PROVIDER] || null;
-export const geocodingEnabled = () => Boolean(provider && SERVER_KEY);
+export const geocodingEnabled = () => Boolean(provider && (provider.keyless || SERVER_KEY));
+
+// Providers with a strict request rate (Nominatim: 1/s) are called one at a time.
+let lastCallAt = 0;
+let queue = Promise.resolve();
+const throttled = (fn) => {
+  if (!provider?.keyless) return fn();
+  const run = queue.then(async () => {
+    const wait = Math.max(0, lastCallAt + 1100 - Date.now());
+    if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+    lastCallAt = Date.now();
+    return fn();
+  });
+  queue = run.catch(() => {});
+  return run;
+};
 
 /** Rounded to ~11m, so a stationary phone does not burn quota on GPS jitter. */
 const cacheKey = ({ lat, lng }) => `${lat.toFixed(4)},${lng.toFixed(4)}`;
@@ -102,11 +139,18 @@ const toCache = (key, value) => {
  * Always resolves. Returns `''` when geocoding is off, the provider errors, times
  * out, or returns nothing usable — callers store coordinates either way.
  */
-export const reverseGeocode = async ({ lat, lng } = {}) => {
+export const reverseGeocode = async (point = {}) => (await reverseGeocodeDetail(point)).address;
+
+/**
+ * Like reverseGeocode, but with the parts a field visit records separately.
+ * Always resolves to { address, pincode, city, state }, empty strings when unknown.
+ */
+export const reverseGeocodeDetail = async ({ lat, lng } = {}) => {
+  const empty = { address: '', pincode: '', city: '', state: '' };
   const latitude = Number(lat);
   const longitude = Number(lng);
-  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return '';
-  if (!geocodingEnabled()) return '';
+  if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) return empty;
+  if (!geocodingEnabled()) return empty;
 
   const key = cacheKey({ lat: latitude, lng: longitude });
   const cached = fromCache(key);
@@ -115,17 +159,21 @@ export const reverseGeocode = async ({ lat, lng } = {}) => {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(provider.build({ lat: latitude, lng: longitude }, SERVER_KEY), {
+    const response = await throttled(() => fetch(provider.build({ lat: latitude, lng: longitude }, SERVER_KEY), {
       signal: controller.signal,
-    });
-    if (!response.ok) return '';
+      headers: provider.headers ? provider.headers() : undefined,
+    }));
+    if (!response.ok) return empty;
     const body = await response.json();
-    const address = String(provider.read(body) || '').trim();
+    const detail = provider.detail
+      ? { ...empty, ...provider.detail(body) }
+      : { ...empty, address: String(provider.read(body) || '').trim() };
+    detail.address = detail.address.trim();
     // Cache misses too — an ungeocodable point is just as expensive to retry.
-    toCache(key, address);
-    return address;
+    toCache(key, detail);
+    return detail;
   } catch {
-    return '';
+    return empty;
   } finally {
     clearTimeout(timer);
   }
@@ -139,4 +187,4 @@ export const geocodeStatus = () => ({
   mapKeyConfigured: Boolean(String(process.env.MAP_BROWSER_KEY || '').trim()),
 });
 
-export default { reverseGeocode, geocodingEnabled, geocodeStatus };
+export default { reverseGeocode, reverseGeocodeDetail, geocodingEnabled, geocodeStatus };

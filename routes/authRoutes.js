@@ -147,6 +147,10 @@ router.post('/login', loginLimiter, async (req, res) => {
       await recordFailedLogin(user._id);
       return invalidCredentials(res);
     }
+    // Only reached with the correct password, so this reveals nothing to a guesser.
+    if (user.status === 'Pending') {
+      return res.status(403).json({ success: false, code: 'ACCOUNT_PENDING', message: 'Your account is waiting for administrator approval. You can sign in once it is approved.' });
+    }
     if (user.status !== 'Active') return invalidCredentials(res);
 
     user.failedLoginAttempts = 0;

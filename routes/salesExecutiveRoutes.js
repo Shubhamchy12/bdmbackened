@@ -23,9 +23,12 @@ import { requireBranch } from '../utils/branchScope.js';
 import { getDealerCreditExposure } from '../services/dealerCreditService.js';
 import { generateBranchNumber } from '../utils/branchSequence.js';
 import { listMyTargetProgress } from '../services/targetService.js';
-import { reverseGeocode, geocodeStatus } from '../services/geoService.js';
+import { reverseGeocode, reverseGeocodeDetail, geocodeStatus } from '../services/geoService.js';
+import { legForCheckIn } from '../services/fieldDayService.js';
+import { applyVisitDetails, resolvePlace, cleanPincode } from '../services/fieldVisitService.js';
 import { emitTrackingUpdate } from '../services/socketService.js';
 import { dealerOrderStockPlan, processDealerOrderRequest } from '../services/dealerOrderProcessingService.js';
+import { isSeManager, requireSeManager } from '../utils/seAccess.js';
 
 const router = Router();
 router.use(protect);
@@ -330,6 +333,21 @@ async function resolveEmployee(req) {
   return employee;
 }
 
+// Sent when a login has no Employee record in this branch. Attendance, expenses and
+// tracking all hang off Employee, so the executive cannot fix this themselves — the
+// message says who can. `code` lets the web and mobile apps show a dedicated screen.
+const NO_EMPLOYEE_PROFILE = {
+  success: false,
+  code: 'NO_EMPLOYEE_PROFILE',
+  message: 'Your login is not linked to an employee record for this branch. Ask HR or your admin to link your user in HRMS → Employee Registration, then try again.',
+};
+
+// Attendance selfie must be a photo uploaded through POST /me/uploads in this app.
+// Set SE_PUNCH_IN_SELFIE_REQUIRED=false only as a stop-gap while an older mobile build
+// that cannot send a selfie is still in use.
+const punchInSelfieRequired = () => String(process.env.SE_PUNCH_IN_SELFIE_REQUIRED ?? 'true').toLowerCase() !== 'false';
+const isUploadedSelfie = (value) => typeof value === 'string' && /\/uploads\/se\/[A-Za-z0-9._-]+$/.test(value.trim());
+
 // Sanitize an incoming {lat,lng,accuracy} payload into stored numbers.
 function normalizeLocation(location) {
   if (!location || typeof location !== 'object') return undefined;
@@ -347,14 +365,30 @@ function normalizeLocation(location) {
   // honest half of "fake GPS detection" — you can detect a mocked fix, not the intent
   // behind it, so this must never be presented as proof.
   const mocked = location.mocked === true;
+  const pincode = cleanPincode(location.pincode);
   return {
     lat,
     lng,
     ...(Number.isFinite(accuracy) ? { accuracy } : {}),
     ...(address ? { address } : {}),
     ...(mocked ? { mocked: true } : {}),
+    ...(pincode ? { pincode } : {}),
   };
 }
+
+/** Fill a missing address/PIN on a fix from the reverse geocoder (no-op when it is off). */
+async function withAddress(location) {
+  if (!location || (location.address && location.pincode)) return location;
+  const detail = await reverseGeocodeDetail(location);
+  return {
+    ...location,
+    ...(!location.address && detail.address ? { address: detail.address } : {}),
+    ...(!location.pincode && cleanPincode(detail.pincode) ? { pincode: cleanPincode(detail.pincode) } : {}),
+  };
+}
+
+/** 'Web' when the Sales Executive web app made the call; the mobile app sends nothing. */
+const sourceOf = (req) => (req.body?.channel === 'web' ? 'Web' : 'App');
 
 // Minutes a punch-in time is past (shiftStart + grace) in the business timezone,
 // using branch HRMS settings. shiftStart is a wall-clock "HH:MM" with no TZ, so
@@ -393,7 +427,7 @@ const attendanceView = (record) => ({
 router.get('/me/attendance/today', requirePermission('se.attendance.view'), async (req, res) => {
   try {
     const employee = await resolveEmployee(req);
-    if (!employee) return res.status(404).json({ success: false, message: 'No employee profile is linked to your account.' });
+    if (!employee) return res.status(404).json(NO_EMPLOYEE_PROFILE);
     const settings = await HrmsSettings.findOne({ branch: req.branchScope }).select('defaultShiftStart graceMinutes').lean();
     const record = await Attendance.findOne({ branch: req.branchScope, employee: employee._id, date: startOfToday() }).lean();
     return res.json({
@@ -412,7 +446,7 @@ router.get('/me/attendance/today', requirePermission('se.attendance.view'), asyn
 router.get('/me/attendance/history', requirePermission('se.attendance.view'), async (req, res) => {
   try {
     const employee = await resolveEmployee(req);
-    if (!employee) return res.status(404).json({ success: false, message: 'No employee profile is linked to your account.' });
+    if (!employee) return res.status(404).json(NO_EMPLOYEE_PROFILE);
     const limit = Math.min(60, Math.max(1, Number.parseInt(req.query.limit, 10) || 30));
     const records = await Attendance.find({ branch: req.branchScope, employee: employee._id })
       .sort({ date: -1 }).limit(limit).lean();
@@ -425,34 +459,46 @@ router.get('/me/attendance/history', requirePermission('se.attendance.view'), as
 router.post('/me/attendance/punch-in', requirePermission('se.attendance.view'), async (req, res) => {
   try {
     const employee = await resolveEmployee(req);
-    if (!employee) return res.status(404).json({ success: false, message: 'No employee profile is linked to your account.' });
+    if (!employee) return res.status(404).json(NO_EMPLOYEE_PROFILE);
 
-    const location = normalizeLocation(req.body?.location);
-    if (!location) return res.status(422).json({ success: false, message: 'A valid GPS location (lat, lng) is required to punch in.' });
-    const selfie = typeof req.body?.selfie === 'string' ? req.body.selfie : '';
+    const rawLocation = normalizeLocation(req.body?.location);
+    if (!rawLocation) return res.status(422).json({ success: false, message: 'A valid GPS location (lat, lng) is required to punch in.' });
+    const selfie = typeof req.body?.selfie === 'string' ? req.body.selfie.trim() : '';
+    if (selfie && !isUploadedSelfie(selfie)) {
+      return res.status(422).json({ success: false, code: 'SELFIE_INVALID', message: 'The selfie must be a photo taken in the app.' });
+    }
+    if (!selfie && punchInSelfieRequired()) {
+      return res.status(422).json({ success: false, code: 'SELFIE_REQUIRED', message: 'A live selfie is required to punch in.' });
+    }
     const lateReason = String(req.body?.lateReason || '').trim();
 
+    // One branch for both the lookup and the insert: the employee's own branch. It is
+    // already inside the request's scope (resolveEmployee matched on it), and unlike
+    // req.branchId it is never a "first selected branch" fallback under All Branches —
+    // so the duplicate check and the saved record can no longer disagree.
+    const attendanceBranch = employee.branchId;
     const today = startOfToday();
-    let record = await Attendance.findOne({ branch: req.branchScope, employee: employee._id, date: today });
+    let record = await Attendance.findOne({ branch: attendanceBranch, employee: employee._id, date: today });
     if (record && record.punchIn) {
       return res.status(409).json({ success: false, message: 'You have already punched in today.' });
     }
 
-    const settings = await HrmsSettings.findOne({ branch: req.branchScope }).select('defaultShiftStart graceMinutes').lean();
+    const settings = await HrmsSettings.findOne({ branch: attendanceBranch }).select('defaultShiftStart graceMinutes').lean();
     const punchInAt = new Date();
     const lateMinutes = computeLateMinutes(punchInAt, settings);
     if (lateMinutes > 0 && !lateReason) {
       return res.status(422).json({ success: false, message: 'You are past the grace period. A late-entry reason is required.', code: 'LATE_REASON_REQUIRED', lateMinutes });
     }
 
-    if (!record) record = new Attendance({ branch: req.branchId, employee: employee._id, date: today });
+    const location = await withAddress(rawLocation);
+    if (!record) record = new Attendance({ branch: attendanceBranch, employee: employee._id, date: today });
     record.punchIn = punchInAt;
     record.punchInLocation = location;
     if (selfie) record.punchInSelfie = selfie;
     record.lateMinutes = lateMinutes;
     record.lateReason = lateMinutes > 0 ? lateReason : '';
     record.status = lateMinutes > 0 ? 'Late' : 'Present';
-    record.source = 'App';
+    record.source = sourceOf(req);
     await record.save();
     return res.json({ success: true, message: lateMinutes > 0 ? `Punched in (${lateMinutes} min late).` : 'Punched in.', data: attendanceView(record.toObject()) });
   } catch (error) {
@@ -464,18 +510,21 @@ router.post('/me/attendance/punch-in', requirePermission('se.attendance.view'), 
 router.post('/me/attendance/punch-out', requirePermission('se.attendance.view'), async (req, res) => {
   try {
     const employee = await resolveEmployee(req);
-    if (!employee) return res.status(404).json({ success: false, message: 'No employee profile is linked to your account.' });
+    if (!employee) return res.status(404).json(NO_EMPLOYEE_PROFILE);
 
     const location = normalizeLocation(req.body?.location);
     if (!location) return res.status(422).json({ success: false, message: 'A valid GPS location (lat, lng) is required to punch out.' });
-    const selfie = typeof req.body?.selfie === 'string' ? req.body.selfie : '';
+    const selfie = typeof req.body?.selfie === 'string' ? req.body.selfie.trim() : '';
+    if (selfie && !isUploadedSelfie(selfie)) {
+      return res.status(422).json({ success: false, code: 'SELFIE_INVALID', message: 'The selfie must be a photo taken in the app.' });
+    }
 
-    const record = await Attendance.findOne({ branch: req.branchScope, employee: employee._id, date: startOfToday() });
+    const record = await Attendance.findOne({ branch: employee.branchId, employee: employee._id, date: startOfToday() });
     if (!record || !record.punchIn) return res.status(409).json({ success: false, message: 'You have not punched in today.' });
     if (record.punchOut) return res.status(409).json({ success: false, message: 'You have already punched out today.' });
 
     record.punchOut = new Date();
-    record.punchOutLocation = location;
+    record.punchOutLocation = await withAddress(location);
     if (selfie) record.punchOutSelfie = selfie;
     const hours = (record.punchOut.getTime() - new Date(record.punchIn).getTime()) / 3600000;
     record.totalHours = Math.round(hours * 100) / 100;
@@ -517,7 +566,7 @@ const expenseView = (expense) => ({
 router.get('/me/expenses', requirePermission('sales.executive.app'), async (req, res) => {
   try {
     const employee = await resolveEmployee(req);
-    if (!employee) return res.status(404).json({ success: false, message: 'No employee profile is linked to your account.' });
+    if (!employee) return res.status(404).json(NO_EMPLOYEE_PROFILE);
 
     const { status, category, page = 1, limit = 20 } = req.query;
     if (status && !EXPENSE_STATUSES.has(String(status))) {
@@ -549,7 +598,7 @@ router.get('/me/expenses', requirePermission('sales.executive.app'), async (req,
 router.get('/me/expenses/stats', requirePermission('sales.executive.app'), async (req, res) => {
   try {
     const employee = await resolveEmployee(req);
-    if (!employee) return res.status(404).json({ success: false, message: 'No employee profile is linked to your account.' });
+    if (!employee) return res.status(404).json(NO_EMPLOYEE_PROFILE);
     const match = { branch: req.branchScope, employee: employee._id };
     const [rows] = await Promise.all([
       Expense.aggregate([
@@ -570,9 +619,15 @@ router.get('/me/expenses/stats', requirePermission('sales.executive.app'), async
 });
 
 router.post('/me/expenses', requirePermission('sales.executive.app'), async (req, res) => {
+  // Optional idempotency: a retried submit with the same key returns the claim already saved.
+  const clientRef = String(req.get('Idempotency-Key') || '').trim().slice(0, 200) || undefined;
   try {
     const employee = await resolveEmployee(req);
-    if (!employee) return res.status(404).json({ success: false, message: 'No employee profile is linked to your account.' });
+    if (!employee) return res.status(404).json(NO_EMPLOYEE_PROFILE);
+    if (clientRef) {
+      const existing = await Expense.findOne({ employee: employee._id, clientRef }).lean();
+      if (existing) return res.json({ success: true, message: `Expense ${existing.expenseNumber} already submitted.`, data: expenseView(existing) });
+    }
 
     const category = String(req.body?.category || '').trim();
     if (!EXPENSE_CATEGORIES.has(category)) {
@@ -615,6 +670,7 @@ router.post('/me/expenses', requirePermission('sales.executive.app'), async (req
       ...(location ? { gpsLocation: { lat: location.lat, lng: location.lng } } : {}),
       status: 'pending',
       createdBy: req.user._id,
+      ...(clientRef ? { clientRef } : {}),
       expenseNumber: await generateBranchNumber(req.branchId, 'expense', expenseDate),
     });
     return res.status(201).json({ success: true, message: `Expense ${expense.expenseNumber} submitted.`, data: expenseView(expense.toObject()) });
@@ -832,14 +888,42 @@ const visitView = (visit) => ({
   checklist: visit.checklist || [],
   missedReason: visit.missedReason || '',
   createdAt: visit.createdAt,
+  // Added for field-visit tracking. Older clients ignore them.
+  visitType: visit.visitType || 'dealer',
+  lead: visit.lead && typeof visit.lead === 'object' ? visit.lead._id : visit.lead || null,
+  prospect: visit.prospect || null,
+  placeAddress: visit.placeAddress || '',
+  placePincode: visit.placePincode || '',
+  placeCity: visit.placeCity || '',
+  checkInPhoto: visit.checkInPhoto || '',
+  leg: visit.leg || null,
+  productsDiscussed: visit.productsDiscussed || [],
+  requirement: visit.requirement || '',
+  enquiry: visit.enquiry || '',
+  generatedLead: visit.generatedLead || null,
+  quotation: visit.quotation || null,
+  salesOrder: visit.salesOrder || null,
+  orderReceived: visit.orderReceived === true || Boolean(visit.salesOrder),
+  orderValue: visit.orderValue ?? null,
+  channel: visit.channel || 'app',
+  // Structured visit report (see VISIT_FORM_OPTIONS). Older clients ignore them.
+  partyType: visit.partyType || visit.visitType || 'dealer',
+  customer: visit.customer && typeof visit.customer === 'object' ? visit.customer._id : visit.customer || null,
+  report: visit.report || null,
+  photos: visit.photos || [],
 });
+
+// Visits to leads, prospects and customers are recorded by the web app. The mobile app's
+// list has only ever contained dealer visits, so it keeps receiving exactly that unless the
+// caller asks for every type with ?scope=all. Retailer visits are dealer visits.
+const DEALER_VISITS_ONLY = { visitType: { $nin: ['lead', 'prospect', 'customer'] } };
 
 router.get('/me/visits', requirePermission('se.route.plan'), async (req, res) => {
   try {
     const { status, page = 1, limit = 20 } = req.query;
     const p = Math.max(1, Number.parseInt(page, 10) || 1);
     const l = Math.min(50, Math.max(1, Number.parseInt(limit, 10) || 20));
-    const filter = { branch: req.branchScope, salesExecutive: req.user._id };
+    const filter = { branch: req.branchScope, salesExecutive: req.user._id, ...(req.query.scope === 'all' ? {} : DEALER_VISITS_ONLY) };
     if (status && ['checked_in', 'completed', 'cancelled'].includes(String(status))) filter.status = status;
 
     const [rows, total] = await Promise.all([
@@ -868,6 +952,7 @@ router.get('/me/visits/active', requirePermission('se.route.plan'), async (req, 
 });
 
 router.post('/me/dealers/:id/visits/check-in', requirePermission('se.route.plan'), async (req, res) => {
+  const clientRef = String(req.body?.clientRef || req.get('Idempotency-Key') || '').trim().slice(0, 100) || undefined;
   try {
     const dealer = await assertMyDealer(req.user._id, req.params.id);
     if (!dealer) return res.status(404).json({ success: false, message: 'Dealer not found or not assigned to you.' });
@@ -875,6 +960,10 @@ router.post('/me/dealers/:id/visits/check-in', requirePermission('se.route.plan'
     // One open visit at a time per executive.
     const open = await DealerVisit.findOne({ salesExecutive: req.user._id, status: 'checked_in' })
       .populate('dealer', 'businessName').lean();
+    // The same check-in retried after a dropped response: hand back the visit it created.
+    if (open && clientRef && open.clientRef === clientRef) {
+      return res.json({ success: true, message: `Checked in at ${open.dealer?.businessName || 'the dealer'}.`, data: visitView(open) });
+    }
     if (open) {
       return res.status(409).json({
         success: false,
@@ -892,8 +981,22 @@ router.post('/me/dealers/:id/visits/check-in', requirePermission('se.route.plan'
     if (!location) return res.status(422).json({ success: false, message: 'A valid GPS location (lat, lng) is required to check in.' });
 
     const now = new Date();
+    const [leg, dealerRecord] = await Promise.all([
+      legForCheckIn({ branch: req.branchScope, userId: req.user._id, location, at: now }),
+      Dealer.findById(dealer._id).select('address city pinCode dealerType').populate('dealerType', 'name').lean(),
+    ]);
+    // Retailers live in Dealer Master under a "Retailer" dealer type; label the visit so.
+    const partyType = /retail/i.test(dealerRecord?.dealerType?.name || '') ? 'retailer' : 'dealer';
+    const place = await resolvePlace({
+      typed: { address: req.body?.placeAddress, pincode: req.body?.placePincode, city: req.body?.placeCity },
+      record: dealerRecord || {},
+      location,
+    });
+    const checkInPhoto = typeof req.body?.photo === 'string' ? req.body.photo.trim().slice(0, 500) : '';
     const visit = await DealerVisit.create({
       branch: req.branchScope,
+      visitType: 'dealer',
+      partyType,
       dealer: dealer._id,
       dealerName: dealer.businessName,
       salesExecutive: req.user._id,
@@ -901,6 +1004,13 @@ router.post('/me/dealers/:id/visits/check-in', requirePermission('se.route.plan'
       purpose,
       checkInAt: now,
       checkInLocation: location,
+      placeAddress: place.placeAddress,
+      placePincode: place.placePincode,
+      placeCity: place.placeCity,
+      ...(checkInPhoto ? { checkInPhoto } : {}),
+      leg,
+      channel: req.body?.channel === 'web' ? 'web' : 'app',
+      ...(clientRef ? { clientRef } : {}),
       createdBy: req.user._id,
       transitions: [{ to: 'checked_in', at: now, by: req.user._id, byName: req.user.name || '' }],
     });
@@ -911,6 +1021,9 @@ router.post('/me/dealers/:id/visits/check-in', requirePermission('se.route.plan'
     if (error.code === 11000) {
       const open = await DealerVisit.findOne({ salesExecutive: req.user._id, status: 'checked_in' })
         .populate('dealer', 'businessName').lean();
+      if (open && clientRef && open.clientRef === clientRef) {
+        return res.json({ success: true, message: 'Checked in.', data: visitView(open) });
+      }
       return res.status(409).json({
         success: false,
         code: 'VISIT_IN_PROGRESS',
@@ -966,11 +1079,17 @@ router.patch('/me/visits/:id/check-out', requirePermission('se.route.plan'), asy
     if (nextFollowUpDate) visit.nextFollowUpDate = nextFollowUpDate;
     if (attachments.length) visit.attachments = attachments;
     if (checklist.length) visit.checklist = checklist;
+    // Optional visit details (products, requirement, linked lead/quotation/order...). Only
+    // fields present in the body are applied, so existing app calls behave as before.
+    const { notes: _n, outcome: _o, nextFollowUpDate: _f, ...details } = req.body || {};
+    // An explicit follow-up date applied above must not be replaced by the report's next action.
+    if (nextFollowUpDate) details.nextFollowUpDate = nextFollowUpDate;
+    await applyVisitDetails(visit, details, { userId: req.user._id, branch: req.branchScope });
     visit.transitions.push({ from: 'checked_in', to: 'completed', at: now, by: req.user._id, byName: req.user.name || '' });
     await visit.save();
     return res.json({ success: true, message: 'Checked out.', data: visitView(visit.toObject()) });
   } catch (error) {
-    return res.status(error.name === 'ValidationError' ? 422 : 500).json({ success: false, message: error.message });
+    return res.status(error.status || (error.name === 'ValidationError' ? 422 : 500)).json({ success: false, message: error.message });
   }
 });
 
@@ -1052,16 +1171,20 @@ const asBranchClause = (scope) => {
 
 function buildVisitFilter(req) {
   const filter = { branch: asBranchClause(req.branchScope) };
-  if (mongoose.isValidObjectId(req.query.salesExecutive)) filter.salesExecutive = asObjectId(req.query.salesExecutive);
+  // A field executive only ever sees their own visits, whatever `salesExecutive` they ask for.
+  if (!isSeManager(req.user)) filter.salesExecutive = asObjectId(req.user._id);
+  else if (mongoose.isValidObjectId(req.query.salesExecutive)) filter.salesExecutive = asObjectId(req.query.salesExecutive);
   if (mongoose.isValidObjectId(req.query.dealer)) filter.dealer = asObjectId(req.query.dealer);
   if (VISIT_STATUSES.includes(String(req.query.status))) filter.status = req.query.status;
   if (VISIT_PURPOSES.has(String(req.query.purpose))) filter.purpose = req.query.purpose;
+  if (['lead', 'prospect', 'customer'].includes(String(req.query.visitType))) filter.visitType = req.query.visitType;
+  else if (req.query.visitType === 'dealer') Object.assign(filter, DEALER_VISITS_ONLY);
   const window = visitDateWindow(req.query);
   if (window) filter.checkInAt = window;
   return filter;
 }
 
-router.get('/visits', requirePermission('se.attendance.view'), async (req, res) => {
+router.get('/visits', requireAnyPermission('se.attendance.view', 'se.management'), async (req, res) => {
   try {
     const p = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
     const l = Math.min(200, Math.max(1, Number.parseInt(req.query.limit, 10) || 50));
@@ -1094,7 +1217,7 @@ router.get('/visits', requirePermission('se.attendance.view'), async (req, res) 
   }
 });
 
-router.get('/visits/summary', requirePermission('se.attendance.view'), async (req, res) => {
+router.get('/visits/summary', requireAnyPermission('se.attendance.view', 'se.management'), async (req, res) => {
   try {
     const filter = buildVisitFilter(req);
     const startOfToday = new Date();
@@ -1150,7 +1273,7 @@ const MONITOR_PERMISSION = 'se.attendance.view';
  * Attendance keys on Employee and DealerVisit on User, so the two are joined through
  * Employee.userId. Assuming one id space here would have silently dropped every row.
  */
-router.get('/monitoring/live', requirePermission(MONITOR_PERMISSION), async (req, res) => {
+router.get('/monitoring/live', requireAnyPermission(MONITOR_PERMISSION, 'se.management'), requireSeManager, async (req, res) => {
   try {
     const branch = asBranchClause(req.branchScope);
     const [activeVisits, employees, punches, latestFixes] = await Promise.all([
@@ -1251,7 +1374,7 @@ router.get('/monitoring/live', requirePermission(MONITOR_PERMISSION), async (req
 });
 
 /** One executive's day in order — every visit with its times, place and duration. */
-router.get('/monitoring/route-history', requirePermission(MONITOR_PERMISSION), async (req, res) => {
+router.get('/monitoring/route-history', requireAnyPermission(MONITOR_PERMISSION, 'se.management'), requireSeManager, async (req, res) => {
   try {
     const filter = { branch: req.branchScope };
     if (req.query.executive) filter.salesExecutive = req.query.executive;
@@ -1293,7 +1416,7 @@ router.get('/monitoring/route-history', requirePermission(MONITOR_PERMISSION), a
 });
 
 /** Visits that were closed as missed, with the reason the executive gave. */
-router.get('/monitoring/missed-visits', requirePermission(MONITOR_PERMISSION), async (req, res) => {
+router.get('/monitoring/missed-visits', requireAnyPermission(MONITOR_PERMISSION, 'se.management'), requireSeManager, async (req, res) => {
   try {
     const filter = { branch: req.branchScope, status: 'missed' };
     const window = visitDateWindow(req.query);
@@ -1326,7 +1449,7 @@ router.get('/monitoring/missed-visits', requirePermission(MONITOR_PERMISSION), a
  * Per-executive productivity for a window: visits, time at dealers, outcomes, and how
  * much of it was verified (a photo, a checklist, a non-mocked fix).
  */
-router.get('/monitoring/productivity', requirePermission(MONITOR_PERMISSION), async (req, res) => {
+router.get('/monitoring/productivity', requireAnyPermission(MONITOR_PERMISSION, 'se.management'), requireSeManager, async (req, res) => {
   try {
     const filter = { branch: req.branchScope };
     const window = visitDateWindow(req.query);
@@ -1551,7 +1674,7 @@ router.post('/me/tracking/ping', requirePermission('se.attendance.view'), async 
 });
 
 /** One executive's breadcrumb trail for a day — what the route replay is drawn from. */
-router.get('/monitoring/trail', requirePermission(MONITOR_PERMISSION), async (req, res) => {
+router.get('/monitoring/trail', requireAnyPermission(MONITOR_PERMISSION, 'se.management'), requireSeManager, async (req, res) => {
   try {
     const executive = req.query.executive;
     if (!executive || !mongoose.isValidObjectId(executive)) {
@@ -1812,6 +1935,10 @@ router.post('/me/order-requests/:id/process',
   requirePermission('quotation.management'),
   requirePermission('sales.order.create'),
   async (req, res) => {
+    // Same ownership check as /stock-plan. Without it any executive holding these
+    // permissions could process another executive's request by guessing its id.
+    const own = await loadOwnRequest(req, res);
+    if (!own) return undefined;
     const session = await mongoose.startSession();
     try {
       let result;
@@ -1856,5 +1983,11 @@ router.post('/me/order-requests/:id/process',
     } finally { await session.endSession(); }
   },
 );
+
+// Shared with routes/salesExecutiveFieldRoutes.js so both validate the same way.
+export {
+  normalizeLocation, withAddress, assertMyDealer, resolveEmployee, visitView, VISIT_PURPOSES,
+  startOfToday, computeLateMinutes,
+};
 
 export default router;

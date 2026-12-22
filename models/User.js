@@ -68,10 +68,19 @@ const userSchema = new mongoose.Schema(
     role: {
       type: String,
       required: true,
-      enum: Object.keys(ROLE_INFO),
+      // Checked against the live role registry (built-in roles plus administrator-added ones),
+      // not a list frozen when this file loads.
+      validate: {
+        validator: (value) => Object.prototype.hasOwnProperty.call(ROLE_INFO, value),
+        message: (props) => `'${props.value}' is not a valid role.`,
+      },
       default: 'sales_executive',
     },
-    status: { type: String, enum: ['Active', 'Inactive'], default: 'Active' },
+    // 'Pending' is a self-registered account waiting for an administrator to approve it.
+    status: { type: String, enum: ['Active', 'Inactive', 'Pending'], default: 'Active' },
+    // Highest extra discount (%) this user may give on a quotation or sales order line,
+    // measured against the system price. null = no limit. Never applied to owner/super admin.
+    maxDiscountPercent: { type: Number, min: 0, max: 100, default: null },
     permissions: [String],
     // Legacy users predate permissionMode; treating them as custom preserves stored grants.
     permissionMode: { type: String, enum: ['role_default', 'custom'], default: 'custom' },
@@ -79,6 +88,7 @@ const userSchema = new mongoose.Schema(
     assignedBranch: { type: String, trim: true, default: '' },
     assignedBranches: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Branch' }],
     defaultBranch: { type: mongoose.Schema.Types.ObjectId, ref: 'Branch' },
+    assignedCompanies: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Company' }],
     assignedWarehouse: { type: mongoose.Schema.Types.ObjectId, ref: 'Warehouse' },
     assignedWarehouses: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Warehouse' }],
     assignedRegions: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Region' }],

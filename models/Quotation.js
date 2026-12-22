@@ -104,6 +104,10 @@ const quotationItemSchema = new mongoose.Schema({
   discount: { type: Number, default: 0 },
   discountType: { type: String, enum: ['flat', 'percentage'], default: 'flat' },
   schemeDiscount: { type: Number, default: 0 },
+  // Extra discount given by staff on this line (kept so the quotation can be edited again).
+  staffDiscountType: { type: String, enum: ['percent', 'flat'], default: 'percent' },
+  staffDiscountValue: { type: Number, default: 0, min: 0 },
+  staffDiscountPerUnit: { type: Number, default: 0, min: 0 },
   discountRuleName: { type: String, default: '' },
   taxableAmount: { type: Number, default: 0 },
   gstPercentage: { type: Number, default: 18 },
@@ -132,6 +136,11 @@ const quotationSchema = new mongoose.Schema(
     customerName: String,
     customerPhone: String,
     customerAddress: String,
+    // Pincode the goods are delivered to. Used to look up the freight rate.
+    deliveryPincode: { type: String, trim: true, default: '' },
+    customerEmail: String,
+    // The CRM lead this quotation was made for (set only at creation).
+    lead: { type: mongoose.Schema.Types.ObjectId, ref: 'Lead' },
     items: [quotationItemSchema],
     // Explicit capture provenance keeps legacy item flags from being mistaken
     // for live stock. stockSnapshotAt proves capture for older records.
@@ -144,6 +153,8 @@ const quotationSchema = new mongoose.Schema(
     totalDiscount: { type: Number, default: 0 },
     totalSchemeDiscount: { type: Number, default: 0 },
     totalTax: { type: Number, default: 0 },
+    // Overall staff discount (%) applied to every line on top of line discounts.
+    discountPercent: { type: Number, default: 0, min: 0, max: 100 },
     freightCharges: { type: Number, default: 0 },
     loadingCharges: { type: Number, default: 0 },
     installationCharges: { type: Number, default: 0 },

@@ -11,7 +11,7 @@ import Delivery from '../models/Delivery.js';
 import PickList from '../models/PickList.js';
 import DispatchTrip from '../models/DispatchTrip.js';
 import ApprovalRequest from '../models/ApprovalRequest.js';
-import { deriveOrderPricing, addCreditApproval } from '../services/orderPricingService.js';
+import { deriveOrderPricing, addCreditApproval, staffDiscountLimitFor } from '../services/orderPricingService.js';
 import { getDealerCreditExposure } from '../services/dealerCreditService.js';
 import { resolvePricing } from '../services/pricingResolver.js';
 import { protect, requireAnyPermission, requirePermission } from '../middleware/auth.js';
@@ -29,7 +29,7 @@ router.use(protect);
 router.use(requireBranch);
 
 const requireSalesOrderStatusPermission = (req, res, next) =>
-  requireAnyPermission(['sales.order.create', 'sales.order.dashboard', 'dispatch.management'])(req, res, next);
+  requireAnyPermission('sales.order.create', 'sales.order.dashboard', 'dispatch.management')(req, res, next);
 
 const SALES_ORDER_STATUSES = new Set([
   'draft', 'confirmed', 'approved', 'processing', 'partial_dispatch', 'partially_closed',
@@ -107,10 +107,11 @@ function pricingContext(data, dealer) {
   }
   return { scope: 'walk_in', orderType: data.orderType === 'online' ? 'online' : 'retail' };
 }
-async function authoritativeOrderData(data, dealer, branchOutstanding, branchId, session, existingReasons = []) {
+async function authoritativeOrderData(data, dealer, branchOutstanding, branchId, session, existingReasons = [], maxStaffDiscountPercent = null) {
   const context = pricingContext(data, dealer);
   const priced = await deriveOrderPricing({
     branchId, ...context, pricingDate: data.orderDate || new Date(), items: data.items,
+    maxStaffDiscountPercent,
     freightCharges: data.freightCharges, loadingCharges: data.loadingCharges,
     installationCharges: data.installationCharges, otherCharges: data.otherCharges,
     advanceAmount: data.advanceAmount, existingApprovalReasons: existingReasons,
@@ -420,7 +421,7 @@ router.get('/search-dealers', requireAnyPermission('sales.order.create', 'quotat
       filter.dealerType = { $in: matchingTypes.map((type) => type._id) };
     }
     const dealers = await Dealer.find(filter).sort({ businessName: 1 }).skip((p - 1) * l).limit(l)
-      .select('businessName dealerCode ownerName mobile city creditLimit creditDays currentOutstanding priceTier dealerType')
+      .select('businessName dealerCode ownerName mobile address city pinCode creditLimit creditDays currentOutstanding priceTier dealerType')
       .populate('dealerType', 'name pricingTier').lean();
     return res.json({ success: true, data: dealers });
   } catch (error) { return res.status(500).json({ success: false, message: error.message }); }
@@ -487,7 +488,7 @@ router.post('/price-preview', requireAnyPermission('sales.order.create', 'quotat
     if (data.dealer && !dealer) return res.status(404).json({ success: false, message: 'Dealer not found.' });
     if (!dealer && !data.customerName) throw validationError('customerName is required for walk-in sales.');
     const outstanding = dealer ? await getBranchOutstanding(req.branchId, dealer._id) : 0;
-    const priced = await authoritativeOrderData(data, dealer, outstanding, req.branchId, null, []);
+    const priced = await authoritativeOrderData(data, dealer, outstanding, req.branchId, null, [], staffDiscountLimitFor(req.user));
     return res.json({ success: true, data: priced });
   } catch (error) { return res.status(error.status || (['CastError', 'ValidationError'].includes(error.name) ? 422 : 500)).json({ success: false, message: error.message }); }
 });
@@ -581,7 +582,9 @@ router.put('/:id', requirePermission('sales.order.create'), async (req, res) => 
       if (!dealer && !candidate.customerName) throw validationError('customerName is required for walk-in sales.');
       const previousExposure = approvalExposureFingerprint(order);
       const outstanding = dealer ? await getBranchOutstanding(req.branchId, dealer._id, session) : 0;
-      const authoritative = await authoritativeOrderData(candidate, dealer, outstanding, req.branchId, session, order.approvalReasons || []);
+      const authoritative = await authoritativeOrderData(
+        candidate, dealer, outstanding, req.branchId, session, order.approvalReasons || [], staffDiscountLimitFor(req.user)
+      );
       const nextExposure = approvalExposureFingerprint({ ...candidate, ...authoritative });
       if (previousExposure !== nextExposure && authoritative.approvalReasons.length) {
         authoritative.approvalReasons = authoritative.approvalReasons.map((reason) => ({ ...reason, status: 'pending' }));

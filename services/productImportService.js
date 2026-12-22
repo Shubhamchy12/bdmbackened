@@ -172,7 +172,7 @@ const readCsv = async (filePath) => {
   return lines.map((l, i) => ({ rowNumber: i + 1, cells: parseLine(l) })).filter((r) => r.cells.some(Boolean));
 };
 
-const PDF_LAYOUT_LABEL = { table: 'a price table', cards: 'one product card per item', catalogue: 'a catalogue with Cat. No. codes' };
+const PDF_LAYOUT_LABEL = { table: 'a price table', cards: 'one product card per item', catalogue: 'a catalogue with Cat. No. codes', showcase: 'a catalogue with one page per product' };
 
 // PDFs have no sheet rows, so "_row" is the product's position in the PDF (1 = first product).
 const readPdf = async (filePath) => {
@@ -285,10 +285,12 @@ export async function importProductRows(rows, { userId, defaultCategory, createB
     if (!categoriesByName.has(k)) categoriesByName.set(k, []);
     categoriesByName.get(k).push(c);
   }
-  const fallbackCategory = defaultCategory && mongoose.isValidObjectId(defaultCategory)
+  let fallbackCategory = defaultCategory && mongoose.isValidObjectId(defaultCategory)
     ? allCategories.find((c) => String(c._id) === String(defaultCategory))
     : null;
   if (defaultCategory && !fallbackCategory) throw Object.assign(new Error('The selected category no longer exists.'), { status: 400 });
+  // No category chosen: use the Tiles department so a sheet without a Category column still imports.
+  if (!fallbackCategory) fallbackCategory = await Category.findOne({ systemKey: 'tiles' }).select('_id name level status').lean();
 
   const brandCache = new Map((await Brand.find({}).select('_id name').lean()).map((b) => [b.name.trim().toLowerCase(), b._id]));
   const { used: usedCodes, next: nextCode } = await nextCodeFactory();
@@ -334,7 +336,7 @@ export async function importProductRows(rows, { userId, defaultCategory, createB
     let categoryId = null;
     if (r.category) categoryId = resolveCategory(r.category, 'category', rowNo);
     else if (fallbackCategory) categoryId = fallbackCategory._id;
-    else { pushError(rowNo, 'category', 'Category is required. Fill the Category cell or select a default category.'); continue; }
+    else { pushError(rowNo, 'category', 'No category given and the Tiles department was not found. Fill the Category cell or select a default category.'); continue; }
     if (!categoryId) continue;
 
     let subcategoryId;

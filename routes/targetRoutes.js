@@ -8,6 +8,7 @@ import { generateBranchNumber } from '../utils/branchSequence.js';
 import {
   TARGET_RULE_MATCH,
   TARGET_METRICS,
+  TARGET_PERIODS,
   METRIC_META,
   listTargetRows,
   expandRule,
@@ -72,7 +73,7 @@ router.get('/meta', requirePermission('incentive.rules.view'), (_req, res) => re
   success: true,
   data: {
     metrics: TARGET_METRICS.map((metric) => ({ value: metric, ...METRIC_META[metric] })),
-    periods: ['monthly', 'quarterly', 'half_yearly', 'annual', 'one_time'],
+    periods: TARGET_PERIODS,
     statuses: ['active', 'scheduled', 'completed', 'expired', 'paused', 'closed'],
   },
 }));

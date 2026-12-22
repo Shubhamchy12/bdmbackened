@@ -71,7 +71,8 @@ export const assignLeadAtomically = async ({
   }
 
   const now = new Date();
-  const deadline = new Date(now.getTime() + (settings.acceptanceDeadlineMinutes * 60000));
+  // Leads are assigned directly: the executive does not accept or decline, so there is no deadline.
+  const deadline = null;
   const targetId = objectId(assignedTo);
   const actorId = objectId(actor._id);
   const reservationFilter = overrideAvailability
@@ -115,7 +116,8 @@ export const assignLeadAtomically = async ({
     assignedBy: actorId,
     assignedByName: actor.name,
     assignedAt: now,
-    response: 'pending',
+    response: 'accepted',
+    respondedAt: now,
     seStatus: availability?.status || 'offline',
     declineReason: overrideAvailability ? `Override: ${String(overrideReason).trim()}` : '',
   };
@@ -142,10 +144,10 @@ export const assignLeadAtomically = async ({
         },
         assignedTo: targetId,
         assignedToName: executive.name,
-        assignmentStatus: 'pending',
+        assignmentStatus: 'accepted',
         assignedAt: now,
-        acceptanceDeadlineAt: deadline,
-        acceptedAt: null,
+        acceptanceDeadlineAt: null,
+        acceptedAt: now,
         declinedAt: null,
         declineReason: '',
         assignmentVersion: { $add: [{ $ifNull: ['$assignmentVersion', 0] }, 1] },

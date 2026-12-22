@@ -302,6 +302,10 @@ export async function resolvePricing(options = {}) {
     }
   }
 
+  // The price the system itself would charge, before any manual rate typed by staff.
+  // Used to measure how much extra discount a user gave (see maxDiscountPercent).
+  const systemEffectiveRate = roundMoney(Math.max(0, effectiveRate));
+
   const hasManualRate = manualRate !== undefined && manualRate !== null && manualRate !== '';
   if (hasManualRate) {
     const requested = Number(manualRate);
@@ -333,6 +337,7 @@ export async function resolvePricing(options = {}) {
     applicableOverride: override, slab: slabSnapshot, rule: ruleSnapshot,
     hasOverride: Boolean(override), discountDealerType,
     manualRate: hasManualRate ? roundMoney(Number(manualRate)) : null,
+    systemEffectiveRate,
   };
 }
 

@@ -7,6 +7,7 @@ import { assertWarehousesInBranch } from '../utils/branchScope.js';
 import { generateBranchNumber } from '../utils/branchSequence.js';
 import { postSubledgerEntry } from '../utils/subledgerPosting.js';
 import { stableUomSnapshot } from './stockUomService.js';
+import { applyCreditToSalesInvoice } from '../utils/invoiceBalance.js';
 import { refreshSalesOrderLine, QUANTITY_TOLERANCE } from '../utils/salesOrderInventory.js';
 import { lockSalesReturnLineage, resolveSalesReturnDeliveryLineage } from './salesReturnLineageService.js';
 
@@ -220,6 +221,7 @@ export async function approveSalesReturn({ current, branchId, approver, remarks 
       referenceId: current._id,
       createdBy: approver,
     });
+    current.invoiceBalanceApplied = await applyCreditToSalesInvoice({ invoiceId: current.invoice, amount: current.grandTotal, session });
   }
   current.status = postedStatus(current.adjustmentType);
   current.approvedBy = approver;

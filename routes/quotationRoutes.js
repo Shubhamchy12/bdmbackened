@@ -10,8 +10,13 @@ import Product from '../models/Product.js';
 import Stock from '../models/Stock.js';
 import Brand from '../models/Brand.js';
 import Category from '../models/Category.js';
+import Lead from '../models/Lead.js';
+import Branch from '../models/Branch.js';
+import { isSmtpConfigured, sendQuotationEmail } from '../services/mailService.js';
+import { buildQuotationEmail } from '../services/quotationShareService.js';
 import { resolvePricing } from '../services/pricingResolver.js';
 import { findActiveDealer, priceQuotation } from '../services/quotationPricingService.js';
+import { staffDiscountLimitFor } from '../services/orderPricingService.js';
 import { convertQuotationCore, conversionFingerprint, conversionSourceKey, findConversionReplay } from '../services/quotationConversionService.js';
 import { assertQuotationMatchesRequest, refreshAndFingerprintRequest } from '../services/dealerOrderRequestService.js';
 import { syncAutomaticApprovalRequest } from '../services/approvalRequestService.js';
@@ -37,6 +42,7 @@ import {
 import { generateBranchNumber } from '../utils/branchSequence.js';
 import { effectiveValidUntil, parseValidityDate, quotationValidity, withQuotationValidity } from '../utils/quotationValidity.js';
 import { resolveStockUom } from '../services/stockUomService.js';
+import { estimateFreight } from '../services/freightService.js';
 
 const router = Router();
 router.use(protect);
@@ -62,6 +68,8 @@ router.param('conversionId', (req, res, next, id) => {
 
 const SERVER_MANAGED_FIELDS = new Set([
   'quotationNumber', 'branch', 'legacyBranch', 'createdBy', 'dealerName', 'dealerCode', 'dealerTypeSnapshot',
+  // Set only when the quotation is created (validated there), never changed by an edit.
+  'lead',
   'subtotal', 'totalDiscount', 'totalSchemeDiscount', 'totalTax', 'roundOff', 'grandTotal',
   'status', 'approvalRequired', 'approvalStatus', 'approvalReasons', 'approvedBy', 'approvalDate', 'approvalRemarks',
   'convertedToSO', 'convertedAt', 'convertedSalesOrders', 'conversionState', 'conversionVersion',
@@ -94,6 +102,17 @@ const routeError = (status, message, code, details) => Object.assign(
   { status, ...(code ? { code } : {}), ...(details ? { details } : {}) },
 );
 const quotationActorScope = req => req.user.role === 'sales_executive' ? { createdBy: req.user._id } : {};
+// When a quotation made from a lead is sent, move the lead to "proposal sent" (only forward,
+// never back from negotiation / won / lost).
+const LEAD_STAGES_BEFORE_PROPOSAL = ['new', 'assigned', 'accepted', 'contacted', 'qualified'];
+async function markLeadProposalSent(quotation, req) {
+  if (!quotation?.lead) return;
+  await Lead.updateOne(
+    { _id: quotation.lead, branch: req.branchScope, status: { $in: LEAD_STAGES_BEFORE_PROPOSAL } },
+    { $set: { status: 'proposal_sent', quotation: quotation._id, quotationNumber: quotation.quotationNumber } },
+  ).catch((err) => console.error('[quotation] could not update lead:', err.message));
+}
+const EMAIL_PATTERN = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[a-z]{2,}$/i;
 function editableBody(body = {}) {
   return Object.fromEntries(Object.entries(body).filter(([key]) => !SERVER_MANAGED_FIELDS.has(key)));
 }
@@ -616,10 +635,25 @@ router.post('/price-preview', requireAnyPermission('sales.order.create', 'quotat
     if (data.dealer && !dealer) throw routeError(404, 'Dealer not found.');
     if (!dealer && !data.customerName) throw routeError(422, 'customerName is required for walk-in quotations.');
     await assertWarehousesInBranch((data.items || []).map(item => item.warehouse), req.branchId);
-    const { fields } = await priceQuotation(data, dealer, req.branchId);
+    const { fields } = await priceQuotation(data, dealer, req.branchId, null, [], {
+      maxStaffDiscountPercent: staffDiscountLimitFor(req.user),
+    });
     fields.items = await applyQuotationUomSnapshots(fields.items, { at: data.quotationDate || new Date() });
     return res.json({ success: true, data: fields });
   } catch (error) { return res.status(error.status || (['CastError', 'ValidationError'].includes(error.name) ? 422 : 500)).json({ success: false, message: error.message }); }
+});
+
+// GET /api/v1/quotations/freight-estimate?pincode=&address=&city=
+// Freight for the delivery location, from the Delivery Pincodes master. Read only.
+router.get('/freight-estimate', requireAnyPermission('sales.order.create', 'quotation.management'), async (req, res) => {
+  try {
+    const str = (v) => String(v ?? '').slice(0, 500);
+    const data = await estimateFreight({ pincode: str(req.query.pincode), address: str(req.query.address), city: str(req.query.city) });
+    res.json({ success: true, data });
+  } catch (error) {
+    console.error('[quotation] freight estimate failed:', error.message);
+    res.status(500).json({ success: false, message: 'Could not calculate freight.' });
+  }
 });
 
 router.get('/:id', requirePermission('quotation.management'), async (req, res) => {
@@ -708,6 +742,16 @@ router.post('/', requirePermission('quotation.management'), async (req, res) => 
       const dealer = data.dealer ? await findActiveDealer(data.dealer, session) : null;
       if (data.dealer && !dealer) throw routeError(404, 'Dealer not found.');
       if (!dealer && !data.customerName) throw routeError(422, 'customerName is required for walk-in quotations.');
+      // Quotation made from a CRM lead. A sales executive may only use a lead assigned to them.
+      if (req.body?.lead) {
+        if (!mongoose.isValidObjectId(req.body.lead)) throw routeError(422, 'lead must be valid.');
+        const lead = await Lead.findOne({ _id: req.body.lead, branch: req.branchScope }).select('_id assignedTo').session(session);
+        if (!lead) throw routeError(404, 'Lead not found.');
+        if (req.user.role === 'sales_executive' && String(lead.assignedTo || '') !== String(req.user._id)) {
+          throw routeError(403, 'This lead is not assigned to you.');
+        }
+        data.lead = lead._id;
+      }
 
       // Customer-type scoping. The type is derived from the dealer where possible
       // rather than trusted from the body, because `customerType` is client-supplied
@@ -719,7 +763,9 @@ router.post('/', requirePermission('quotation.management'), async (req, res) => 
       );
 
       await assertWarehousesInBranch((data.items || []).map(item => item.warehouse), req.branchId, { session });
-      const { fields } = await priceQuotation(data, dealer, req.branchId, session);
+      const { fields } = await priceQuotation(data, dealer, req.branchId, session, [], {
+        maxStaffDiscountPercent: staffDiscountLimitFor(req.user),
+      });
       const stockSnapshotAt = new Date();
       fields.items = await applyQuotationUomSnapshots(fields.items, { session, at: data.quotationDate });
       fields.items = await applyQuotationStockSnapshot(fields.items, req.branchId, { session });
@@ -776,6 +822,12 @@ router.post('/', requirePermission('quotation.management'), async (req, res) => 
       });
     });
     const status = idempotent ? 200 : 201;
+    if (!idempotent && quotation.lead) {
+      await Lead.updateOne(
+        { _id: quotation.lead, branch: req.branchScope },
+        { $set: { quotation: quotation._id, quotationNumber: quotation.quotationNumber } },
+      ).catch((err) => console.error('[quotation] could not link lead:', err.message));
+    }
     const responseQuotation = await quotationDto(quotation);
     return res.status(status).json({
       success: true,
@@ -818,7 +870,9 @@ router.put('/:id', requirePermission('quotation.management'), async (req, res) =
       if (data.dealer && !dealer) throw routeError(404, 'Dealer not found.');
       if (!dealer && !data.customerName) throw routeError(422, 'customerName is required for walk-in quotations.');
       await assertWarehousesInBranch((data.items || []).map(item => item.warehouse), req.branchId, { session });
-      const { fields } = await priceQuotation(data, dealer, req.branchId, session, quotation.approvalReasons || []);
+      const { fields } = await priceQuotation(data, dealer, req.branchId, session, quotation.approvalReasons || [], {
+        maxStaffDiscountPercent: staffDiscountLimitFor(req.user),
+      });
       fields.items = await applyQuotationUomSnapshots(fields.items, { session, at: data.quotationDate });
       fields.items = await applyQuotationStockSnapshot(fields.items, req.branchId, { session });
       Object.assign(quotation, updates, fields, {
@@ -977,6 +1031,7 @@ router.patch('/:id/status', requirePermission('quotation.management'), async (re
         });
       }
     });
+    if (status === 'sent') await markLeadProposalSent(quotation, req);
     return res.json({
       success: true,
       message: `Quotation marked as ${status}.`,
@@ -986,6 +1041,55 @@ router.patch('/:id/status', requirePermission('quotation.management'), async (re
   finally { await session.endSession(); }
 });
 
+// POST /quotations/:id/send-email  { to, message? }
+// Emails the quotation to the customer and, if it was a draft or approved, marks it as sent.
+router.post('/:id/send-email', requirePermission('quotation.management'), async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) throw routeError(422, 'Invalid quotation.');
+    const to = String(req.body?.to || '').trim().toLowerCase();
+    if (to.length > 200 || !EMAIL_PATTERN.test(to)) throw routeError(422, 'Enter a valid email address.');
+    const note = String(req.body?.message || '').trim().slice(0, 2000);
+    const quotation = await Quotation.findOne({ _id: req.params.id, branch: req.branchScope, ...quotationActorScope(req) });
+    if (!quotation) throw routeError(404, 'Quotation not found.');
+    if (!['draft', 'approved', 'sent', 'accepted'].includes(quotation.status)) {
+      throw routeError(409, `A ${quotation.status.replace(/_/g, ' ')} quotation cannot be sent to the customer.`);
+    }
+    const validUntil = effectiveValidUntil(quotation.validUntil);
+    if (validUntil && new Date(validUntil) < new Date() && quotation.status !== 'accepted') {
+      throw routeError(409, 'This quotation has expired. Extend its validity before sending it.');
+    }
+    if (!isSmtpConfigured()) {
+      throw routeError(503, 'Email is not set up on the server yet. Add SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS and MAIL_FROM to the backend .env file, or send it on WhatsApp.');
+    }
+    const branch = await Branch.findById(quotation.branch).select('name address city state phone email gstin').lean();
+    const content = buildQuotationEmail({ quotation, branch, note, senderName: req.user.name });
+    try {
+      await sendQuotationEmail({ to, ...content, replyTo: branch?.email || undefined });
+    } catch (mailError) {
+      console.error('[quotation] email failed:', mailError.message);
+      throw routeError(502, 'The email server rejected the message. Check the SMTP settings and the address, then try again.');
+    }
+    const set = quotation.customerEmail ? {} : { customerEmail: to };
+    const canMarkSent = ['draft', 'approved'].includes(quotation.status) && quotation.conversionState !== 'partial';
+    if (canMarkSent) set.status = 'sent';
+    let updated = quotation;
+    if (Object.keys(set).length) {
+      updated = await Quotation.findOneAndUpdate(
+        { _id: quotation._id, branch: req.branchScope, status: quotation.status },
+        { $set: set },
+        { new: true, runValidators: true },
+      ) || quotation;
+    }
+    if (updated.status === 'sent') await markLeadProposalSent(updated, req);
+    return res.json({
+      success: true,
+      message: `Quotation ${quotation.quotationNumber} emailed to ${to}.`,
+      data: await quotationDto(updated),
+    });
+  } catch (error) {
+    return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'Could not send the email.' });
+  }
+});
 router.post('/:id/convert', requirePermission('quotation.management'), requirePermission('sales.order.create'), async (req, res) => {
   const mode = req.body?.mode || 'full';
   const includePartialLines = req.body?.includePartialLines === true;

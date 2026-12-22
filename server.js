@@ -5,6 +5,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import connectDB from './config/db.js';
+import { loadCustomRoles, startCustomRoleRefresh } from './services/customRoleService.js';
 import errorHandler from './middleware/errorHandler.js';
 import authRoutes from './routes/authRoutes.js';
 import dealerAuthRoutes from './routes/dealerAuthRoutes.js';
@@ -21,6 +22,7 @@ import userRoutes from './routes/userRoutes.js';
 import categoryRoutes from './routes/categoryRoutes.js';
 import attributeRoutes from './routes/attributeRoutes.js';
 import productRoutes from './routes/productRoutes.js';
+import productCatalogueImportRoutes from './routes/productCatalogueImportRoutes.js';
 import masterRoutes from './routes/masterRoutes.js';
 import salesOrderRoutes from './routes/salesOrderRoutes.js';
 import hrmsRoutes from './routes/hrmsRoutes.js';
@@ -72,6 +74,7 @@ import supportChatRoutes from './routes/supportChatRoutes.js';
 import branchRoutes from './routes/branchRoutes.js';
 import companyRoutes from './routes/companyRoutes.js';
 import salesExecutiveRoutes from './routes/salesExecutiveRoutes.js';
+import salesExecutiveFieldRoutes from './routes/salesExecutiveFieldRoutes.js';
 import dealerOrderRequestRoutes from './routes/dealerOrderRequestRoutes.js';
 import attendanceRoutes from './routes/attendanceRoutes.js';
 import performanceRoutes from './routes/performanceRoutes.js';
@@ -169,6 +172,8 @@ app.use('/api/v1/category-setup', categoryRoutes);
 // Attribute definitions — the per-category fields that let one product schema serve
 // every vertical instead of carrying a column per vertical.
 app.use('/api/v1/attributes', attributeRoutes);
+// Design catalogue PDF staging area. Must be mounted before /products, whose /:id route would otherwise match it.
+app.use('/api/v1/products/catalogue-import', productCatalogueImportRoutes);
 app.use('/api/v1/products', productRoutes);
 app.use('/api/v1/masters/branches', branchRoutes);
 // Company master owns its own router (like branches) so it must be mounted before
@@ -226,6 +231,7 @@ app.use('/api/v1/incentives', incentiveRoutes);
 app.use('/api/v1/targets', targetRoutes); // SE target authoring (facade over target incentive rules)
 app.use('/api/v1/support-chat', supportChatRoutes); // admin view of the dealer<->executive thread
 app.use('/api/v1/sales-executive', salesExecutiveRoutes);
+app.use('/api/v1/sales-executive', salesExecutiveFieldRoutes); // web field visits + admin SE management
 app.use('/api/v1/attendance', attendanceRoutes);
 app.use('/api/v1/performance', performanceRoutes);
 
@@ -251,6 +257,14 @@ let shuttingDown = false;
 
 const start = async () => {
   await connectDB();
+  // Roles added by administrators live in the database; register them before any request is served.
+  try {
+    const count = await loadCustomRoles();
+    if (count) console.log(`[custom-roles] loaded ${count} custom role(s)`);
+    startCustomRoleRefresh();
+  } catch (err) {
+    console.error('[custom-roles] could not load custom roles:', err.message);
+  }
   reservationExpiryScheduler = startReservationExpiryScheduler();
   quotationHoldExpiryScheduler = startQuotationHoldExpiryScheduler();
   httpServer = app.listen(PORT, HOST, () => {

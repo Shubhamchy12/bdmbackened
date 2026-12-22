@@ -5,6 +5,7 @@ import DealerEmployee from '../models/DealerEmployee.js';
 import User from '../models/User.js';
 import { resolveDealerEmployeePermissions } from '../config/dealerPermissions.js';
 import { userHasPermission } from '../middleware/auth.js';
+import { isSeManager } from '../utils/seAccess.js';
 
 /**
  * Realtime chat transport (SOW 17.8).
@@ -130,11 +131,13 @@ async function roomsForPrincipal(principal) {
   // The support desk sees every thread; that is the point of the admin screen.
   if (userHasPermission(principal.user, 'support.chat')) rooms.push(SUPPORT_ROOM);
 
-  // Field tracking is likewise a permission, not a given. Gated on the same
-  // permission the REST monitoring endpoints use, so a socket cannot leak a position
+  // Field tracking is likewise a permission, not a given. Gated on the same rule the
+  // REST monitoring endpoints use (isSeManager), so a socket cannot leak a position
   // that the HTTP API would refuse — and joined per assigned branch, so a watcher in
-  // one branch is never sent another branch's positions at all.
-  if (userHasPermission(principal.user, 'se.attendance.view')) {
+  // one branch is never sent another branch's positions at all. A sales executive
+  // holds `se.attendance.view` for their own attendance, so that alone must not
+  // subscribe them to everyone's live positions.
+  if (isSeManager(principal.user)) {
     for (const branch of principal.user.assignedBranches || []) {
       const id = branch?._id || branch;
       if (id) rooms.push(roomForMonitoring(id));

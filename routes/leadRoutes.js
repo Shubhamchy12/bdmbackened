@@ -35,7 +35,7 @@ const CREATE_FIELDS = [
   'name', 'phone', 'alternatePhone', 'email', 'businessName', 'city', 'state', 'address', 'pinCode',
   'customerType', 'leadSource', 'leadChannel', 'leadType', 'campaign', 'referredBy', 'interestedIn',
   'interestedProducts', 'estimatedArea', 'estimatedValue', 'projectType', 'priority', 'nextFollowupDate',
-  'remarks', 'tags', 'status',
+  'remarks', 'tags',
 ];
 const UPDATE_FIELDS = CREATE_FIELDS.filter((field) => !['name', 'phone'].includes(field)).concat(['name', 'phone']);
 const CHANNEL_BY_LEGACY_TYPE = {
@@ -79,7 +79,7 @@ const leadOr404 = async (req, resourceKey = '*') => {
   return { lead, scope };
 };
 
-router.get('/events', requireAnyPermission('lead.view', 'lead.app'), (req, res) => {
+router.get('/events', requireAnyPermission('lead.view', 'lead.app', 'lead.respond'), (req, res) => {
   res.status(200);
   res.set({
     'Content-Type': 'text/event-stream',
@@ -213,9 +213,12 @@ router.get('/stats', requirePermission('lead.view'), asyncRoute(async (req, res)
   res.json({ success: true, data: { total, unassigned, pending, accepted, contacted, won, lost, hotLeads, todayLeads } });
 }));
 
-router.get('/my-leads', requirePermission('lead.app'), asyncRoute(async (req, res) => {
+// Also open to people who view or respond to leads, so the new-lead popup can show leads
+// assigned while they were signed out. Without lead.app they see only leads assigned to them.
+router.get('/my-leads', requireAnyPermission('lead.app', 'lead.respond', 'lead.view'), asyncRoute(async (req, res) => {
   await expireAssignments({ branchId: req.branchScope });
   const scope = await getLeadRecordPredicate(req, 'app');
+  if (!userHasPermission(req.user, 'lead.app')) scope.assignedTo = req.user._id;
   const leads = await Lead.aggregate([
     { $match: { ...scope, status: { $nin: TERMINAL_STATUSES } } },
     { $set: {
@@ -247,6 +250,12 @@ router.get('/', requirePermission('lead.view'), asyncRoute(async (req, res) => {
     filter.$or = [{ leadNumber: regex }, { name: regex }, { phone: regex }, { businessName: regex }, { city: regex }];
   }
   if (status) filter.status = status;
+  if (req.query.followupDue === 'today') {
+    const endOfToday = new Date();
+    endOfToday.setHours(23, 59, 59, 999);
+    filter.nextFollowupDate = { $lte: endOfToday };
+    if (!status) filter.status = { $nin: TERMINAL_STATUSES };
+  }
   if (customerType) filter.customerType = customerType;
   if (assignedTo && req.user.role !== 'sales_executive') filter.assignedTo = new mongoose.Types.ObjectId(assignedTo);
   if (assignmentStatus) filter.assignmentStatus = assignmentStatus;
@@ -325,20 +334,20 @@ router.post('/', requirePermission('lead.create'), asyncRoute(async (req, res) =
     if (!se) return res.status(422).json({ success: false, message: 'Selected Sales Executive not found in this branch.' });
     data.assignedTo = se._id;
     data.assignedToName = se.name;
-    data.assignmentStatus = 'pending';
+    // Assigned directly: no accept / decline step and no deadline.
+    data.assignmentStatus = 'accepted';
     data.status = 'assigned';
     data.assignedAt = now;
+    data.acceptedAt = now;
     data.assignmentVersion = 1;
-    // acceptance deadline from settings
-    const settings = await (await import('../services/leadAssignmentService.js')).getLeadOperationsSetting(req.branchScope);
-    data.acceptanceDeadlineAt = new Date(now.getTime() + settings.acceptanceDeadlineMinutes * 60000);
     data.assignmentHistory = [{
       assignedTo: se._id,
       assignedToName: se.name,
       assignedBy: req.user._id,
       assignedByName: req.user.name,
       assignedAt: now,
-      response: 'pending',
+      response: 'accepted',
+      respondedAt: now,
     }];
   }
 
@@ -498,7 +507,7 @@ router.patch('/:id/assign', requirePermission('lead.assign'), asyncRoute(async (
     overrideAvailability: req.body.overrideAvailability === true,
     overrideReason: req.body.overrideReason || '',
   });
-  res.json({ success: true, message: `Lead assigned to ${lead.assignedToName}. Awaiting acceptance.`, data: lead });
+  res.json({ success: true, message: `Lead assigned to ${lead.assignedToName}.`, data: lead });
 }));
 
 router.patch('/:id/accept', requirePermission('lead.respond'), asyncRoute(async (req, res) => {

@@ -337,6 +337,16 @@ router.put('/brands/:id', async (req, res) => {
 
 router.delete('/brands/:id', requireBranch, async (req, res) => {
   try {
+    // A brand still used by products must not be removed; the products would lose it.
+    if (mongoose.isValidObjectId(req.params.id)) {
+      const productCount = await Product.countDocuments({ brand: req.params.id });
+      if (productCount) {
+        return res.status(409).json({
+          success: false,
+          message: `Cannot delete this brand. ${productCount} product${productCount === 1 ? ' uses' : 's use'} it. Move or remove those products first.`,
+        });
+      }
+    }
     // Pull the brand out of every category that lists it BEFORE deleting, rather than
     // refusing. Refusing would mean an admin has to unlink ten categories by hand just to
     // retire a brand, and every one left behind would be a dangling id in `brands[]`.

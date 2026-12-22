@@ -190,6 +190,7 @@ export const AVAILABLE_PERMISSIONS = {
     { id: "se.dealer.insights", name: "SE Dealer Insights" },
     { id: "se.collections.view", name: "SE Collections" },
     { id: "se.targets.view", name: "SE Targets" },
+    { id: "se.management", name: "Sales Executive Management (admin monitoring, live map, targets)" },
     { id: "delivery.executive.app", name: "Delivery Executive App" },
     { id: "de.assignment.manage", name: "DE Assignment" },
     { id: "de.monitoring.view", name: "DE Monitoring" },
@@ -255,6 +256,7 @@ export const ROLE_DEFAULT_PERMISSIONS = {
     'incentive.reconciliation', 'incentive.rules.view', 'incentive.rules.manage',
     'incentive.earnings.view', 'incentive.earnings.record', 'incentive.earnings.approve', 'incentive.earnings.pay',
     'asset.management',
+    'se.management',
   ],
   sub_admin: [
     'dashboard.view', 'notification.inbox', 'webmanagement.manage', 'document.management', 'task.management', 'complaint.management', 'product.master', 'category.setup',
@@ -267,6 +269,7 @@ export const ROLE_DEFAULT_PERMISSIONS = {
     'dispatch.management', 'dispatch.verify', 'delivery.management', 'delivery.view',
     'finance.management', 'dealer.ledger', 'supplier.ledger',
     'reports.sales', 'reports.purchase', 'reports.inventory',
+    'se.management',
   ],
   sales_manager: [
     'dashboard.view', 'notification.inbox', 'task.management', 'complaint.management', 'product.master', 'dealer.master', 'dealer.assignment.manage', 'dealer.type', 'dealer.category',
@@ -284,6 +287,7 @@ export const ROLE_DEFAULT_PERMISSIONS = {
     'sales.executive.app', 'dealer.order.requests',
     'dealer.order_request.review', 'dealer.order_request.approve',
     'dealer.scheme', 'scheme.entry', 'scheme.analysis', 'claim.submission',
+    'se.management',
   ],
   purchase_manager: [
     'dashboard.view', 'notification.inbox', 'task.management', 'product.master', 'products.create', 'products.update',

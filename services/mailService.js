@@ -25,6 +25,24 @@ const escapeHtml = (value) => String(value || '').replace(/[&<>"']/g, (character
   "'": '&#39;',
 }[character]));
 
+export const isSmtpConfigured = smtpConfigured;
+export { escapeHtml };
+
+// Sends one quotation email. The HTML is built on the server (quotationShareService), never
+// taken from the browser.
+export const sendQuotationEmail = async ({ to, subject, html, text, replyTo }) => {
+  if (!smtpConfigured()) return { sent: false, reason: 'smtp_not_configured' };
+  await createTransport().sendMail({
+    from: process.env.MAIL_FROM || process.env.SMTP_USER,
+    to,
+    subject,
+    text,
+    html,
+    ...(replyTo ? { replyTo } : {}),
+  });
+  return { sent: true };
+};
+
 export const sendPasswordResetEmail = async ({ email, name, resetUrl }) => {
   if (!smtpConfigured()) return { sent: false, reason: 'smtp_not_configured' };
   const safeName = escapeHtml(name || 'there');

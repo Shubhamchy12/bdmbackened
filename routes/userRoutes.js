@@ -2,10 +2,12 @@ import { Router } from 'express';
 import mongoose from 'mongoose';
 import User from '../models/User.js';
 import Branch from '../models/Branch.js';
+import Company from '../models/Company.js';
 import Warehouse from '../models/Warehouse.js';
 import Region from '../models/Region.js';
 import Dealer from '../models/Dealer.js';
 import Employee from '../models/Employee.js';
+import CustomRole from '../models/CustomRole.js';
 import { protect, requirePermission, userHasPermission } from '../middleware/auth.js';
 import { linkEmployeeAndUser } from '../services/employeeAccessService.js';
 import { findMobileOwner, MOBILE_OWNER_TYPE } from '../services/mobileIdentityService.js';
@@ -25,6 +27,12 @@ import {
 import { validateStrongPassword } from '../utils/authSecurity.js';
 import { canonicalPhone } from '../utils/phone.js';
 import { dealersHeldBy, reassignAllDealers } from '../services/dealerAssignmentService.js';
+import {
+  MAX_CUSTOM_ROLES,
+  colorForName,
+  registerCustomRole,
+  roleKeyFromName,
+} from '../services/customRoleService.js';
 
 const KNOWN_PERMISSIONS = new Set(
   Object.values(AVAILABLE_PERMISSIONS).flat().map((permission) => permission.id)
@@ -251,6 +259,28 @@ async function normalizeBranchAssignments(input, role, existingUser = null, acto
   return { assignedBranches, defaultBranch: defaultBranch || undefined };
 }
 
+// Companies are assigned the same way as branches: a list of active companies the
+// user works under. Non-global actors may only hand out companies they hold.
+async function normalizeCompanyAssignments(input, existingUser = null, actor = null) {
+  const raw = hasOwn(input, 'assignedCompanies')
+    ? input.assignedCompanies
+    : (existingUser?.assignedCompanies || []);
+  const assignedCompanies = normalizeIdList(raw || [], 'Assigned companies');
+  if (assignedCompanies.length) {
+    const activeCount = await Company.countDocuments({ _id: { $in: assignedCompanies }, status: 'active' });
+    if (activeCount !== assignedCompanies.length) {
+      throw httpError(422, 'All assigned companies must exist and be active.');
+    }
+  }
+  if (actor && !hasGlobalBranchAccess(actor) && hasOwn(input, 'assignedCompanies')) {
+    const actorCompanyIds = new Set((actor.assignedCompanies || []).map(idString));
+    if (assignedCompanies.some((id) => !actorCompanyIds.has(id))) {
+      throw httpError(403, 'You may assign only your own companies.');
+    }
+  }
+  return { assignedCompanies };
+}
+
 function existingIds(existingUser, pluralField, legacyField = null) {
   const plural = existingUser?.[pluralField] || [];
   if (plural.length) return normalizeIdList(plural, pluralField);
@@ -410,6 +440,7 @@ function populateAssignmentRefs(query, actor) {
   query
     .populate('assignedBranches', 'branchCode name status')
     .populate('defaultBranch', 'branchCode name status')
+    .populate('assignedCompanies', 'legalName tradeName gstin status')
     .populate('assignedWarehouse', 'warehouseCode name branch status')
     .populate('assignedWarehouses', 'warehouseCode name branch status');
   if (hasGlobalBranchAccess(actor)) {
@@ -519,6 +550,75 @@ const router = Router();
 router.use(protect);
 router.use(requirePermission('users.manage'));
 
+// ── Self-registered accounts waiting for approval ───────────────────────────
+// A request stores the role the person asked for. Approval assigns branches and
+// activates the account; access stays editable afterwards in User Management.
+const canReviewRole = (actor, role) => {
+  try { assertCanAssignRole(actor, role); return true; } catch { return false; }
+};
+
+router.get('/pending-signups', async (req, res) => {
+  try {
+    const pending = await User.find({ status: 'Pending' })
+      .select('name email phone role createdAt permissions')
+      .sort({ createdAt: 1 })
+      .lean();
+    const data = pending
+      .filter((user) => canReviewRole(req.user, user.role))
+      .map((user) => ({ ...user, permissionCount: (user.permissions || []).length, permissions: undefined }));
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(error.status || 500).json({ success: false, message: error.message });
+  }
+});
+
+router.post('/:id/approve', async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) throw httpError(422, 'Invalid user ID.');
+    const target = await User.findById(req.params.id);
+    if (!target || target.status !== 'Pending') throw httpError(404, 'No pending request found for this user.');
+
+    const role = req.body.role || target.role;
+    assertCanAssignRole(req.user, role);
+    const branchAssignments = await normalizeBranchAssignments(req.body, role, null, req.user);
+    const permissionState = resolvePermissions(
+      { ...req.body, permissionMode: req.body.permissionMode || 'role_default' },
+      role,
+      target,
+      req.user
+    );
+
+    Object.assign(target, {
+      role,
+      status: 'Active',
+      mustChangePassword: false,
+      ...permissionState,
+      ...branchAssignments,
+    });
+    await target.save();
+    return res.json({
+      success: true,
+      message: `${target.name} approved as ${ROLE_INFO[role]?.name || role}.`,
+      user: await getPopulatedUser(target._id, req.user),
+    });
+  } catch (error) {
+    return res.status(error.status || 500).json({ success: false, message: error.message });
+  }
+});
+
+router.post('/:id/reject', async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) throw httpError(422, 'Invalid user ID.');
+    const target = await User.findById(req.params.id).select('status role name');
+    if (!target || target.status !== 'Pending') throw httpError(404, 'No pending request found for this user.');
+    assertCanAssignRole(req.user, target.role);
+    // Only never-approved self-registrations can be removed here; they own no records.
+    await User.deleteOne({ _id: target._id, status: 'Pending' });
+    return res.json({ success: true, message: 'Request rejected and removed.' });
+  } catch (error) {
+    return res.status(error.status || 500).json({ success: false, message: error.message });
+  }
+});
 /**
  * Who holds a mobile number.
  *
@@ -570,6 +670,83 @@ router.post('/:id/link-employee', async (req, res) => {
   }
 });
 
+// POST /users/roles - add a new role / position (for example "Store Keeper").
+//
+// A new role is modelled on an existing one: it takes that role's place in the hierarchy and,
+// unless a permission list is sent, its permissions. Three rules keep this from becoming a way
+// around the existing limits:
+//   1. The new role must rank BELOW the person creating it (only a super administrator may
+//      model one on any non-global role), so nobody can mint a role above their own.
+//   2. It can only hold permissions the creator already holds (the same check used when granting
+//      permissions to a user), and never the unrestricted '*'.
+//   3. It can never be a global (super admin / owner) role, and built-in roles cannot be changed.
+router.post('/roles', async (req, res) => {
+  try {
+    const actor = req.user;
+    const name = String(req.body.name || '').trim().replace(/\s+/g, ' ');
+    if (!/^[A-Za-z0-9][A-Za-z0-9 &.,'()/-]{1,59}$/.test(name)) {
+      throw httpError(422, "Enter a role name of 2 to 60 characters. Letters, numbers, spaces and & . , ' ( ) / - are allowed.");
+    }
+    const description = String(req.body.description || '').trim().slice(0, 200);
+    // A new role starts at staff level (20) and with no permissions. The person adding a user
+    // then picks that user's permissions, so nothing is granted by creating a role. It always
+    // ranks below the person creating it.
+    const actorRank = ROLE_INFO[actor.role]?.rank ?? -1;
+    const rank = Math.min(20, actorRank - 1);
+    if (actor.role !== 'super_admin' && rank < 1) {
+      throw httpError(403, 'Your role is too low to add a new role.');
+    }
+    const taken = Object.values(ROLE_INFO).some((info) => String(info.name).toLowerCase() === name.toLowerCase());
+    if (taken) throw httpError(409, `A role named "${name}" already exists.`);
+    if (await CustomRole.countDocuments() >= MAX_CUSTOM_ROLES) {
+      throw httpError(422, `At most ${MAX_CUSTOM_ROLES} custom roles can be created.`);
+    }
+
+    const requested = req.body.permissions === undefined
+      ? []
+      : req.body.permissions;
+    if (Array.isArray(requested) && requested.includes('*')) {
+      throw httpError(422, 'A new role cannot have unrestricted access. Select the permissions it needs.');
+    }
+    const permissions = validatePermissionGrant(actor, requested);
+
+    const baseKey = roleKeyFromName(name);
+    if (baseKey === 'custom_') throw httpError(422, 'The role name must contain letters or numbers.');
+    let key = baseKey;
+    for (let n = 2; (Object.prototype.hasOwnProperty.call(ROLE_INFO, key) || await CustomRole.exists({ key })) && n < 50; n += 1) {
+      key = `${baseKey}_${n}`;
+    }
+
+    const role = await CustomRole.create({
+      key, name, description, rank,
+      color: colorForName(name),
+      permissions,
+      createdBy: actor._id,
+    });
+    registerCustomRole(role);
+
+    await logActivity({
+      user: actor,
+      action: 'create',
+      module: 'user',
+      recordId: role._id,
+      recordTitle: role.name,
+      recordModel: 'CustomRole',
+      description: `Added role "${role.name}"`,
+      branch: req.branchScope,
+      req,
+    });
+    return res.status(201).json({
+      success: true,
+      message: `Role "${role.name}" added.`,
+      data: { key: role.key, ...ROLE_INFO[role.key], permissions: ROLE_DEFAULT_PERMISSIONS[role.key] },
+    });
+  } catch (error) {
+    if (error?.code === 11000) return res.status(409).json({ success: false, message: 'A role with this name already exists.' });
+    if (!error.status) console.error('[users] add role failed:', error);
+    return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'Could not add the role.' });
+  }
+});
 router.get('/permissions-config', (req, res) => {
   res.json({
     success: true,
@@ -589,10 +766,14 @@ router.get('/assignment-options', async (req, res) => {
       ? { status: 'active' }
       : { _id: { $in: getAssignedBranchIds(req.user) }, status: 'active' };
     const branches = await Branch.find(branchFilter)
-      .select('branchCode name status')
+      .select('branchCode name status companies')
       .sort({ name: 1 })
       .lean();
     const branchIds = branches.map((branch) => branch._id);
+    const companies = await Company.find({
+      status: 'active',
+      ...(globalAccess ? {} : { _id: { $in: (req.user.assignedCompanies || []).map(idString) } }),
+    }).select('legalName tradeName gstin status').sort({ legalName: 1 }).lean();
 
     const [warehouses, regions, dealers, employees] = await Promise.all([
       Warehouse.find({ branch: { $in: branchIds }, status: 'active' })
@@ -623,7 +804,7 @@ router.get('/assignment-options', async (req, res) => {
 
     return res.json({
       success: true,
-      data: { branches, warehouses, regions, dealers, departments, reports, employees },
+      data: { branches, companies, warehouses, regions, dealers, departments, reports, employees },
       availability: {
         warehouses: { available: true, reason: null },
         regions: restrictedAvailability,
@@ -717,9 +898,20 @@ router.get('/', async (req, res) => {
   }
 });
 
+// Max discount % a user may give. Blank / null means no limit.
+const normalizeMaxDiscount = (value) => {
+  if (value === undefined || value === null || value === '') return null;
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0 || number > 100) {
+    throw httpError(422, 'Max discount must be between 0 and 100%.');
+  }
+  return Math.round(number * 100) / 100;
+};
+
 router.post('/', async (req, res) => {
   try {
     const { name, username, email, password, phone, status } = req.body;
+    const maxDiscountPercent = normalizeMaxDiscount(req.body.maxDiscountPercent);
     const role = req.body.role || 'sales_executive';
     if (!username || !email || !password || !name || !phone) {
       throw httpError(422, 'Name, username, email, phone, and password are required.');
@@ -736,6 +928,7 @@ router.post('/', async (req, res) => {
     if (passwordError) throw httpError(422, passwordError);
 
     const branchAssignments = await normalizeBranchAssignments(req.body, role, null, req.user);
+    const companyAssignments = await normalizeCompanyAssignments(req.body, null, req.user);
     const assignments = await normalizeAssignments(req.body, branchAssignments, null, req.user);
     const permissionState = resolvePermissions(
       { ...req.body, permissionMode: req.body.permissionMode || 'role_default' },
@@ -752,9 +945,11 @@ router.post('/', async (req, res) => {
       phone: normalizedPhone,
       role,
       status: status || 'Active',
+      maxDiscountPercent,
       mustChangePassword: true,
       ...permissionState,
       ...branchAssignments,
+      ...companyAssignments,
       ...assignments,
       createdBy: req.user._id,
     });
@@ -818,16 +1013,20 @@ router.put('/:id', async (req, res) => {
     if (hasOwn(req.body, 'assignedBranches')) branchInput.assignedBranches = req.body.assignedBranches;
     if (hasOwn(req.body, 'defaultBranch')) branchInput.defaultBranch = req.body.defaultBranch;
     const branchAssignments = await normalizeBranchAssignments(branchInput, nextRole, user, req.user);
+    const companyAssignments = await normalizeCompanyAssignments(req.body, user, req.user);
     const assignments = await normalizeAssignments(req.body, branchAssignments, user, req.user);
     const permissionState = resolvePermissions(req.body, nextRole, user, req.user);
 
     for (const field of ['name', 'username', 'email']) {
       if (hasOwn(req.body, field)) user[field] = req.body[field];
     }
+    if (hasOwn(req.body, 'maxDiscountPercent')) {
+      user.maxDiscountPercent = normalizeMaxDiscount(req.body.maxDiscountPercent);
+    }
     user.phone = normalizedPhone;
     user.status = requestedStatus;
     user.role = nextRole;
-    Object.assign(user, permissionState, branchAssignments, assignments);
+    Object.assign(user, permissionState, branchAssignments, companyAssignments, assignments);
     if (isReactivation) {
       user.lastReactivation = {
         at: new Date(),
@@ -915,6 +1114,71 @@ router.post('/:id/reset-password', async (req, res) => {
   }
 });
 
+// Permanent deletion. Deactivation stays the normal way to switch someone off;
+// this exists for accounts that were never used (wrong sign-up, test accounts).
+// It is limited to Owner / Super Admin, only for accounts already Inactive or
+// Pending, and refused while any business record still points at the user, so no
+// invoice, order or employee record is left referencing a user that is gone.
+// Audit-style logs keep a name snapshot, so they do not block deletion.
+const DELETE_IGNORED_MODELS = new Set(['ActivityLog', 'Notification']);
+router.delete('/:id/permanent', async (req, res) => {
+  try {
+    if (!['super_admin', 'owner'].includes(req.user.role)) {
+      throw httpError(403, 'Only an Owner or Super Admin can delete a user permanently.');
+    }
+    if (!mongoose.isValidObjectId(req.params.id)) throw httpError(422, 'Invalid user ID.');
+    if (idEquals(req.params.id, req.user._id)) throw httpError(400, 'You cannot delete your own account.');
+
+    const target = await User.findById(req.params.id).select('name email role status').lean();
+    if (!target) throw httpError(404, 'User not found.');
+    if (target.status === 'Active') {
+      throw httpError(409, 'Deactivate this user first, then delete permanently.', 'DEACTIVATE_FIRST');
+    }
+    // An Owner may remove an old Owner / Super Admin account only once it is
+    // switched off; the acting Owner is itself active, so the system is never left
+    // without a top-level account.
+    if (['super_admin', 'owner'].includes(target.role) && req.user.role !== 'super_admin'
+      && target.status === 'Active') {
+      throw httpError(403, 'Only a Super Admin can delete an active Owner or Super Admin.');
+    }
+    const confirmEmail = String(req.body?.confirmEmail || '').trim().toLowerCase();
+    if (confirmEmail !== String(target.email).toLowerCase()) {
+      throw httpError(422, 'Type the user\'s email exactly to confirm deletion.');
+    }
+
+    const snapshot = await captureUserDependencies(target._id);
+    const blocking = snapshot.byModel.filter((item) => !DELETE_IGNORED_MODELS.has(item.model));
+    if (blocking.length) {
+      throw Object.assign(
+        httpError(409, `${target.name} is linked to existing records and cannot be deleted permanently. Keep the account deactivated instead.`, 'USER_HAS_RECORDS'),
+        { details: { byModel: blocking.map(({ model, count }) => ({ model, count })) } }
+      );
+    }
+
+    await User.deleteOne({ _id: target._id, status: { $ne: 'Active' } });
+    res.locals.skipAutoActivityLog = true;
+    await logActivity({
+      user: req.user,
+      action: 'delete',
+      module: 'user',
+      recordId: target._id,
+      recordTitle: target.name,
+      recordModel: 'User',
+      description: `Permanently deleted user ${target.name} (${target.email})`,
+      metadata: { role: target.role, previousStatus: target.status },
+      branch: req.branchScope,
+      req,
+    });
+    return res.json({ success: true, message: `${target.name} was deleted permanently.` });
+  } catch (error) {
+    return res.status(error.status || 500).json({
+      success: false,
+      message: error.message,
+      ...(error.code ? { code: error.code } : {}),
+      ...(error.details ? { details: error.details } : {}),
+    });
+  }
+});
 router.delete('/:id', async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) throw httpError(422, 'Invalid user ID.');

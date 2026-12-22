@@ -20,7 +20,8 @@ const requireOwner = (req, res, next) => {
   return next();
 };
 
-const VALID_ROLES = new Set(Object.keys(ROLE_INFO));
+// Read the registry at call time so roles added by an administrator are accepted too.
+const VALID_ROLES = { has: (role) => Object.prototype.hasOwnProperty.call(ROLE_INFO, role) };
 const VALID_MODES = new Set(['all_time', 'rolling_days', 'fixed_range']);
 const validateRule = (rule, label) => {
   if (rule?.enabled === false) return null;

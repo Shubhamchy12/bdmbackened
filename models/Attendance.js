@@ -9,8 +9,8 @@ const attendanceSchema = new mongoose.Schema(
     // Punch
     punchIn: { type: Date },
     punchOut: { type: Date },
-    punchInLocation: { lat: Number, lng: Number, accuracy: Number, address: String, mocked: Boolean },
-    punchOutLocation: { lat: Number, lng: Number, accuracy: Number, address: String, mocked: Boolean },
+    punchInLocation: { lat: Number, lng: Number, accuracy: Number, address: String, mocked: Boolean, pincode: String },
+    punchOutLocation: { lat: Number, lng: Number, accuracy: Number, address: String, mocked: Boolean, pincode: String },
     punchInSelfie: String,
     punchOutSelfie: String,
 
@@ -37,7 +37,8 @@ const attendanceSchema = new mongoose.Schema(
     // Remarks
     remarks: { type: String, default: '' },
     markedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
-    source: { type: String, enum: ['GPS', 'Biometric', 'Manual', 'App'], default: 'Manual' },
+    // 'Web' = punched through the Sales Executive web app; 'App' = the mobile app.
+    source: { type: String, enum: ['GPS', 'Biometric', 'Manual', 'App', 'Web'], default: 'Manual' },
   },
   { timestamps: true }
 );

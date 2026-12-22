@@ -83,7 +83,12 @@ router.delete('/:id', requirePermission('dealer.master'), async (req, res) => {
   try {
     const { safeDelete } = await import('../middleware/safeDelete.js');
     const Customer = (await import('../models/Customer.js')).default;
-    const result = await safeDelete(Customer, req.params.id, { user: req.user, module: 'customer', titleField: 'name', codeField: 'customerCode' });
+    // Customers are global, so the branch is only audit context. Fall back to the user's
+    // default branch so a delete does not fail just because no branch is selected.
+    const result = await safeDelete(Customer, req.params.id, {
+      user: req.user, req, branch: req.branchScope || req.branchId || req.user?.defaultBranch,
+      module: 'customer', titleField: 'name', codeField: 'customerCode',
+    });
     res.status(result.status || 200).json(result);
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 });

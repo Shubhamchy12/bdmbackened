@@ -99,7 +99,7 @@ const importFileFilter = (_req, file, cb) => {
 export const uploadProductImportFile = multer({
   storage: storageFor(productImportDirectory),
   fileFilter: importFileFilter,
-  limits: { fileSize: 20 * 1024 * 1024, files: 1 },
+  limits: { fileSize: 60 * 1024 * 1024, files: 1 },
 }).single('file');
 
 // Brand logos are uploaded through the category-setup permission boundary.

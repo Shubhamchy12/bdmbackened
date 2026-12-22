@@ -55,6 +55,8 @@ const purchaseReturnSchema = new mongoose.Schema(
     approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     approvalDate: Date,
     approvalRemarks: String,
+    // Amount this note took off the invoice balance, kept so a reversal restores the same amount.
+    invoiceBalanceApplied: { type: Number, default: 0, min: 0 },
     reversedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     reversedAt: Date,
     reversalReason: String,

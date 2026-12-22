@@ -236,8 +236,75 @@ export function addCreditApproval(pricingResult, dealer, branchOutstanding, exis
   return { creditLimitExceeded, approvalReasons: merged, approvalStatus: approvalStatusForReasons(merged) };
 }
 
+// Staff discount on a quotation: an extra discount per line (percent or rupees per unit) and
+// an overall percent for the whole quotation, applied on top of the configured price. It is
+// folded into the regular discount, so GST, totals and the minimum-price approval check all
+// use the discounted rate. Lines without a staff discount are returned unchanged.
+export function applyStaffDiscount(resolution, source, overallPercent, index) {
+  const type = source.staffDiscountType === 'flat' ? 'flat' : 'percent';
+  const value = Number(source.staffDiscountValue || 0);
+  if (!Number.isFinite(value) || value < 0) throw routeError(422, `items[${index}] discount must be 0 or more.`);
+  if (type === 'percent' && value > 100) throw routeError(422, `items[${index}] discount cannot be more than 100%.`);
+  if (!value && !overallPercent) return resolution;
+  const rate = resolution.effectiveRate;
+  const lineOff = type === 'percent' ? (rate * value) / 100 : Math.min(value, rate);
+  const overallOff = ((rate - lineOff) * overallPercent) / 100;
+  const extra = roundMoney(Math.min(rate, lineOff + overallOff));
+  if (extra <= 0) return resolution;
+  const effectiveRate = roundMoney(rate - extra);
+  const regularDiscountPerUnit = roundMoney(resolution.regularDiscountPerUnit + extra);
+  const belowMinimum = resolution.minimumSellingRate > 0 && effectiveRate < resolution.minimumSellingRate;
+  return {
+    ...resolution,
+    effectiveRate,
+    regularDiscountPerUnit,
+    regularDiscountAmount: roundMoney(regularDiscountPerUnit * resolution.quantity),
+    taxableAmount: roundMoney(effectiveRate * resolution.quantity),
+    belowMinimum,
+    requiresApproval: belowMinimum,
+    staffDiscountPerUnit: extra,
+  };
+}
+
+// The discount cap for the user saving a quotation or sales order. Owner and super
+// admin are never capped; everyone else is capped only when maxDiscountPercent is set.
+export function staffDiscountLimitFor(user) {
+  if (!user || ['super_admin', 'owner'].includes(user.role)) return null;
+  const limit = user.maxDiscountPercent;
+  return limit === null || limit === undefined || limit === '' || !Number.isFinite(Number(limit))
+    ? null
+    : Number(limit);
+}
+
+// Extra discount a user gave on one line, as a percent of the system price. Covers the
+// line % / flat discount, the overall %, and a manual rate typed below the system price.
+function extraDiscountPercent(resolution) {
+  const system = Number(resolution.systemEffectiveRate);
+  if (!Number.isFinite(system) || system <= 0) return 0;
+  const given = system - Number(resolution.effectiveRate || 0);
+  return given > 0 ? (given / system) * 100 : 0;
+}
+
+export function assertWithinDiscountLimit(resolutions, limit, skip = new Set()) {
+  if (limit === null || limit === undefined) return;
+  resolutions.forEach((resolution, index) => {
+    if (skip.has(index)) return;
+    const percent = extraDiscountPercent(resolution);
+    // 0.01 tolerance so rupee rounding never trips a line that is exactly at the limit.
+    if (percent > limit + 0.01) {
+      const product = resolution.product || {};
+      const name = product.productCode || product.itemName || `line ${index + 1}`;
+      throw routeError(422, `Discount on ${name} is ${roundMoney(percent)}%. Your maximum allowed discount is ${limit}%.`);
+    }
+  });
+}
+
 export async function deriveOrderPricing(options = {}) {
   const {
+    // Quotation-wide staff discount in percent (quotations only; 0 everywhere else).
+    quotationDiscountPercent = 0,
+    // Max extra discount (%) the saving user may give; null = no limit. See staffDiscountLimitFor.
+    maxStaffDiscountPercent = null,
     branchId, dealerId, dealerTypeId, scope, orderType = dealerId ? 'dealer' : 'retail',
     // Lets a caller pin the rate column, e.g. the website selling at MRP. Omitted
     // everywhere else, so existing callers resolve exactly as before.
@@ -249,11 +316,17 @@ export async function deriveOrderPricing(options = {}) {
   } = options;
   const normalized = await normalizeOrderItemsUom(items, session, { requireItemUnit });
 
+  const overallPercent = Number(quotationDiscountPercent || 0);
+  if (!Number.isFinite(overallPercent) || overallPercent < 0 || overallPercent > 100) {
+    throw routeError(422, 'Overall discount must be between 0 and 100%.');
+  }
+  // Lines restored from a stored snapshot already include their staff discount.
+  const fromSnapshot = new Set();
   let resolutions;
   if (preserveSnapshots) {
-    resolutions = await Promise.all(normalized.map(async ({ source, quantity }) => {
+    resolutions = await Promise.all(normalized.map(async ({ source, quantity }, index) => {
       const preserved = await loadPreservedResolution(source, quantity, session);
-      if (preserved) return preserved;
+      if (preserved) { fromSnapshot.add(index); return preserved; }
       return resolvePricing({
         branchId, dealerId, dealerTypeId, scope, product: source.product, preferredTier,
         quantity, manualRate: source.manualRate, orderType, pricingDate, session,
@@ -270,6 +343,12 @@ export async function deriveOrderPricing(options = {}) {
       preferredTier, orderType, pricingDate, orderAmount, session,
     })));
   }
+
+  resolutions = resolutions.map((resolution, index) => (fromSnapshot.has(index)
+    ? resolution
+    : applyStaffDiscount(resolution, normalized[index].source, overallPercent, index)));
+  // Lines restored from a stored snapshot keep their already-agreed price.
+  assertWithinDiscountLimit(resolutions, maxStaffDiscountPercent, fromSnapshot);
 
   let subtotal = 0;
   let totalDiscount = 0;
@@ -314,6 +393,10 @@ export async function deriveOrderPricing(options = {}) {
       discount: resolution.regularDiscountPerUnit,
       discountType: 'flat',
       schemeDiscount: resolution.schemeDiscountAmount,
+      // What the staff typed, kept so the quotation can be edited again.
+      staffDiscountType: source.staffDiscountType === 'flat' ? 'flat' : 'percent',
+      staffDiscountValue: Number(source.staffDiscountValue || 0),
+      staffDiscountPerUnit: resolution.staffDiscountPerUnit || 0,
       taxableAmount,
       gstPercentage,
       cgst: roundMoney(gstAmount / 2),

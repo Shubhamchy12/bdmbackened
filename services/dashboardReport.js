@@ -18,6 +18,9 @@ import Employee from '../models/Employee.js';
 import Attendance from '../models/Attendance.js';
 import Leave from '../models/Leave.js';
 import ActivityLog from '../models/ActivityLog.js';
+import Branch from '../models/Branch.js';
+import Company from '../models/Company.js';
+import mongoose from 'mongoose';
 import { userHasPermission } from '../middleware/auth.js';
 
 const DASHBOARD_TIMEZONE = 'Asia/Kolkata';
@@ -701,15 +704,66 @@ export const getDashboardReport = async (req, res) => {
     return res.status(403).json({ success: false, message: 'All-branch dashboard access is limited to owners and super administrators.' });
   }
 
-  const branchIds = requestedScope === 'all'
-    ? (req.user.assignedBranches || []).map((branch) => branch?._id || branch).filter(Boolean)
+  // Company-wise view: a company has no column on transactions, so it is resolved
+  // to the branches it trades from (Branch.companies) and the report is scoped to
+  // those branches. Limited to roles that may see all branches.
+  // Accepts one company (companyId) or several (companyIds=a,b,c); the report is
+  // scoped to the union of their branches.
+  const companyIds = [...new Set(
+    String(req.query.companyIds || req.query.companyId || '').split(',').map((id) => id.trim()).filter(Boolean)
+  )];
+  const companyId = companyIds.length ? companyIds.join(',') : '';
+  let companyInfo = null;
+  let companyBranchIds = null;
+  if (companyIds.length) {
+    if (!req.hasGlobalBranchAccess && !req.allBranches) {
+      return res.status(403).json({ success: false, message: 'Company-wise dashboard access is limited to owners and super administrators.' });
+    }
+    if (companyIds.some((id) => !mongoose.isValidObjectId(id))) {
+      return res.status(400).json({ success: false, message: 'companyIds contains an invalid id.' });
+    }
+    const found = await Company.find({ _id: { $in: companyIds } }).select('legalName tradeName gstin').lean();
+    if (!found.length) {
+      return res.status(404).json({ success: false, message: 'Company not found.' });
+    }
+    companyInfo = found.length === 1
+      ? found[0]
+      : { tradeName: found.map((company) => company.tradeName || company.legalName).join(', '), count: found.length };
+    const linked = await Branch.find({ companies: { $in: companyIds } }).select('_id').lean();
+    companyBranchIds = linked.map((branch) => String(branch._id));
+  }
+  // Several branches can be picked for viewing (branchIds=a,b,c). They are only
+  // ever narrowed to the user's own assigned branches, never widened.
+  const requestedBranchIds = [...new Set(
+    String(req.query.branchIds || '').split(',').map((id) => id.trim()).filter(Boolean)
+  )];
+  if (requestedBranchIds.some((id) => !mongoose.isValidObjectId(id))) {
+    return res.status(400).json({ success: false, message: 'branchIds contains an invalid id.' });
+  }
+  // Several branches picked in the header: report across exactly those.
+  const headerMulti = (req.multiBranch === true || req.allBranches === true) && (req.branchIds || []).length > 0;
+  const useAllScope = requestedScope === 'all' || Boolean(companyId) || requestedBranchIds.length > 0 || headerMulti;
+  let branchIds = useAllScope
+    ? (headerMulti ? req.branchIds : (req.user.assignedBranches || []).map((branch) => branch?._id || branch).filter(Boolean))
     : [req.branchId || req.branchScope];
+  if (requestedBranchIds.length) {
+    branchIds = branchIds.filter((id) => requestedBranchIds.includes(String(id)));
+    if (!branchIds.length) {
+      return res.status(403).json({ success: false, message: 'None of the selected branches are assigned to you.' });
+    }
+  }
+  if (companyBranchIds) {
+    branchIds = branchIds.filter((id) => companyBranchIds.includes(String(id)));
+    if (!branchIds.length) {
+      return res.status(404).json({ success: false, message: 'No branches are linked to this company.' });
+    }
+  }
   if (!branchIds.length) {
     return res.status(428).json({ success: false, code: 'BRANCH_REQUIRED', message: 'No active branches are available for this dashboard scope.' });
   }
 
-  const scopeMatch = requestedScope === 'all' ? { branch: { $in: branchIds } } : { branch: req.branchScope };
-  const employeeScopeMatch = requestedScope === 'all' ? { branchId: { $in: branchIds } } : { branchId: req.branchScope };
+  const scopeMatch = useAllScope ? { branch: { $in: branchIds } } : { branch: req.branchScope };
+  const employeeScopeMatch = useAllScope ? { branchId: { $in: branchIds } } : { branchId: req.branchScope };
   const periods = getPeriods();
 
   let profitRange;
@@ -758,7 +812,8 @@ export const getDashboardReport = async (req, res) => {
   const warnings = resolved.flatMap(({ name, value }) => (value.warnings || []).map((message) => ({ section: name, message })));
   const metadata = {
     branch: req.branch ? { _id: req.branch._id, branchCode: req.branch.branchCode, name: req.branch.name } : null,
-    scope: requestedScope,
+    scope: useAllScope ? 'all' : requestedScope,
+    company: companyInfo,
     branchCount: branchIds.length,
     timezone: DASHBOARD_TIMEZONE,
     generatedAt: new Date().toISOString(),
@@ -779,4 +834,104 @@ export const getDashboardReport = async (req, res) => {
   if (sections.collections) Object.assign(compatibility, { pendingPayments: sections.collections.pendingCollection, pendingPaymentsCount: sections.collections.pendingOrders });
 
   return res.json({ success: true, data: { metadata, sections, ...compatibility } });
+};
+
+// ── Company comparison ──────────────────────────────────────────────────────
+// Side-by-side KPIs for several companies. Transactions carry a branch, not a
+// company, so each company is resolved to the branches it trades from
+// (Branch.companies). "Combined" is computed over the union of those branches,
+// so a branch shared by two companies is counted once in the combined row even
+// though it appears in both company rows.
+const MAX_COMPARE_COMPANIES = 10;
+
+const comparisonRow = async (branchIds, periods, profitRange, user) => {
+  const scopeMatch = { branch: { $in: branchIds } };
+  const want = (permissions) => hasAnyPermission(user, permissions);
+  const [sales, collections, inventory, profitability] = await Promise.all([
+    want(SECTION_PERMISSIONS.sales) ? buildSales(scopeMatch, periods, user) : null,
+    want(SECTION_PERMISSIONS.collections) ? buildCollections(scopeMatch, periods, user) : null,
+    want(SECTION_PERMISSIONS.inventory) ? buildInventory(scopeMatch, periods) : null,
+    want(SECTION_PERMISSIONS.profitability) ? buildProfitability(scopeMatch, profitRange) : null,
+  ]);
+  return {
+    branchCount: branchIds.length,
+    todaySales: sales?.todaySales ?? null,
+    todayOrders: sales?.todayOrders ?? null,
+    monthSales: sales?.monthSales ?? null,
+    monthOrders: sales?.monthOrders ?? null,
+    monthGrowth: sales?.monthGrowth ?? null,
+    pendingOrders: sales?.pendingOrders ?? null,
+    todayCollection: collections?.todayCollection ?? null,
+    monthCollection: collections?.monthCollection ?? null,
+    outstanding: collections?.pendingCollection ?? null,
+    overdue: collections?.overdueCollection ?? null,
+    stockValue: inventory?.stockValue ?? null,
+    lowStockProducts: inventory?.lowStockProducts ?? null,
+    netSales: profitability?.netSales ?? null,
+  };
+};
+
+export const getCompanyComparison = async (req, res) => {
+  try {
+    if (!req.hasGlobalBranchAccess && !req.allBranches) {
+      return res.status(403).json({ success: false, message: 'Company comparison is limited to owners and super administrators.' });
+    }
+    const ids = [...new Set(String(req.query.companyIds || '').split(',').map((id) => id.trim()).filter(Boolean))];
+    if (!ids.length) return res.status(422).json({ success: false, message: 'Select at least one company.' });
+    if (ids.length > MAX_COMPARE_COMPANIES) {
+      return res.status(422).json({ success: false, message: `Compare at most ${MAX_COMPARE_COMPANIES} companies at a time.` });
+    }
+    if (ids.some((id) => !mongoose.isValidObjectId(id))) {
+      return res.status(422).json({ success: false, message: 'One or more company ids are invalid.' });
+    }
+
+    const periods = getPeriods();
+    let profitRange;
+    try {
+      profitRange = resolveProfitRange(periods, req.query);
+    } catch (error) {
+      return res.status(error.status || 400).json({ success: false, message: error.message });
+    }
+
+    const allowed = new Set((req.user.assignedBranches || []).map((branch) => String(branch?._id || branch)));
+    const [companies, branches] = await Promise.all([
+      Company.find({ _id: { $in: ids } }).select('legalName tradeName gstin').lean(),
+      Branch.find({ companies: { $in: ids }, status: 'active' }).select('_id name branchCode companies').lean(),
+    ]);
+    const byId = new Map(companies.map((company) => [String(company._id), company]));
+
+    const rows = await Promise.all(ids.filter((id) => byId.has(id)).map(async (id) => {
+      const own = branches.filter((branch) => (branch.companies || []).map(String).includes(id)
+        && allowed.has(String(branch._id)));
+      const company = byId.get(id);
+      const base = {
+        companyId: id,
+        name: company.tradeName || company.legalName,
+        gstin: company.gstin,
+        branches: own.map((branch) => ({ _id: branch._id, name: branch.name, branchCode: branch.branchCode })),
+      };
+      if (!own.length) return { ...base, branchCount: 0, empty: true };
+      return { ...base, ...(await comparisonRow(own.map((branch) => branch._id), periods, profitRange, req.user)) };
+    }));
+
+    const unionIds = [...new Set(rows.flatMap((row) => row.branches.map((branch) => String(branch._id))))];
+    const combined = unionIds.length
+      ? await comparisonRow(unionIds.map((id) => new mongoose.Types.ObjectId(id)), periods, profitRange, req.user)
+      : null;
+    const sharedBranches = rows.length > 1
+      && unionIds.length < rows.reduce((sum, row) => sum + row.branches.length, 0);
+
+    return res.json({
+      success: true,
+      data: {
+        rows,
+        combined,
+        sharedBranches,
+        profitPeriod: { preset: profitRange.preset, from: dateKey(profitRange.from), to: dateKey(addDays(profitRange.to, -1)) },
+        generatedAt: new Date().toISOString(),
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
 };

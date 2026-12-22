@@ -157,7 +157,10 @@ router.put('/site-settings', async (req, res) => {
 registerCrud('/hero', HeroSection);
 registerCrud('/marquee', MarqueeItem);
 registerCrud('/pincodes', DeliveryPincode, {
-  beforeSave: (data) => { if (data.pincode) data.pincode = String(data.pincode).trim(); },
+  beforeSave: (data) => {
+    if (data.pincode) data.pincode = String(data.pincode).trim();
+    if (data.freightCharge !== undefined) data.freightCharge = Math.max(0, Number(data.freightCharge) || 0);
+  },
 });
 registerCrud('/banners', HomeBanner);
 // DEPRECATED PATH — `/categories` still serves the flat HomeCategory collection so the

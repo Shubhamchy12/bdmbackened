@@ -11,6 +11,7 @@ import { assertWarehousesInBranch, requireBranch } from '../utils/branchScope.js
 import { generateBranchNumber } from '../utils/branchSequence.js';
 import { requestFingerprint as fingerprintRequest } from '../utils/idempotency.js';
 import { postSubledgerEntry } from '../utils/subledgerPosting.js';
+import { applyDebitToSupplierInvoice, restoreDebitToSupplierInvoice } from '../utils/invoiceBalance.js';
 
 const router = Router();
 router.use(protect);
@@ -443,6 +444,7 @@ router.patch('/:id/approve', requirePermission('debit.note'), async (req, res) =
           referenceId: current._id,
           createdBy: req.user._id,
         });
+        current.invoiceBalanceApplied = await applyDebitToSupplierInvoice({ invoiceId: current.supplierInvoice, amount: current.grandTotal, session });
       }
       current.status = 'debit_issued';
       current.approvedBy = req.user._id;
@@ -512,6 +514,8 @@ router.patch('/:id/reverse', requirePermission('debit.note'), async (req, res) =
           referenceId: current._id,
           createdBy: req.user._id,
         });
+        await restoreDebitToSupplierInvoice({ invoiceId: current.supplierInvoice, applied: current.invoiceBalanceApplied, session });
+        current.invoiceBalanceApplied = 0;
       }
       current.status = 'reversed';
       current.reversedBy = req.user._id;

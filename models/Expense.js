@@ -8,6 +8,9 @@ import mongoose from 'mongoose';
 const expenseSchema = new mongoose.Schema(
   {
     expenseNumber: { type: String, required: true },
+  // Client-generated key (Idempotency-Key header) so a retried submit after a network drop
+  // returns the claim already saved instead of filing it twice.
+  clientRef: { type: String, trim: true },
     branch: { type: mongoose.Schema.Types.ObjectId, ref: 'Branch', index: true },
     employee: { type: mongoose.Schema.Types.ObjectId, ref: 'Employee', required: true },
     employeeName: String,
@@ -56,6 +59,7 @@ expenseSchema.index({ branch: 1, status: 1, expenseDate: -1 });
 expenseSchema.index({ branch: 1, employee: 1, status: 1 });
 expenseSchema.index({ branch: 1, expenseNumber: 1 }, { unique: true });
 expenseSchema.index({ employee: 1, status: 1 });
+expenseSchema.index({ employee: 1, clientRef: 1 }, { sparse: true });
 expenseSchema.index({ status: 1, expenseDate: -1 });
 
 export default mongoose.model('Expense', expenseSchema);

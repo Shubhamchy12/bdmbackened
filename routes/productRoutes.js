@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import mongoose from 'mongoose';
 import path from 'path';
+import fs from 'fs';
 import { fileURLToPath } from 'url';
 import Product from '../models/Product.js';
 import ProductOption from '../models/ProductOption.js';
@@ -10,6 +11,8 @@ import Brand from '../models/Brand.js';
 import Category from '../models/Category.js';
 import Dealer from '../models/Dealer.js';
 import Branch from '../models/Branch.js';
+import Warehouse from '../models/Warehouse.js';
+import { applyStockMovement, stockOperationKey } from '../services/stockMovementService.js';
 import { protect, requirePermission, requireAnyPermission } from '../middleware/auth.js';
 import { uploadProductImages, uploadBulkImport } from '../middleware/upload.js';
 import { normalizeProductUomConfig } from '../services/stockUomService.js';
@@ -19,6 +22,7 @@ import { pdfToRows } from '../services/productPdfParser.js';
 import { isBdmSheet, convertBdmRows } from '../services/productSheetConverter.js';
 import { parseImportFile, importProductRows, IMPORT_FIELDS } from '../services/productImportService.js';
 import { uploadProductImportFile } from '../middleware/upload.js';
+import { matchCatalogueImages } from '../services/catalogueImageService.js';
 import { resolvePricing } from '../services/pricingResolver.js';
 import { resolveDealerBranch } from '../services/dealerAssignmentService.js';
 import {
@@ -651,7 +655,23 @@ router.get('/:id', async (req, res) => {
 // POST /api/v1/products
 router.post('/', canCreateProduct, async (req, res) => {
   try {
-    const productData = { ...req.body, createdBy: req.user._id };
+    // Optional opening stock, put into one warehouse together with the new product.
+    const { openingStock: rawOpeningStock, openingWarehouse, ...body } = req.body;
+    const openingStock = Number(rawOpeningStock || 0);
+    let openingWarehouseDoc = null;
+    if (openingStock < 0 || !Number.isFinite(openingStock)) {
+      return res.status(422).json({ success: false, message: 'Opening stock must be 0 or more.' });
+    }
+    if (openingStock > 0) {
+      if (!mongoose.isValidObjectId(openingWarehouse)) {
+        return res.status(422).json({ success: false, message: 'Select the warehouse for the opening stock.' });
+      }
+      openingWarehouseDoc = await Warehouse.findOne({ _id: openingWarehouse, status: 'active' }).select('branch name').lean();
+      if (!openingWarehouseDoc?.branch) {
+        return res.status(422).json({ success: false, message: 'The opening stock warehouse was not found or is inactive.' });
+      }
+    }
+    const productData = { ...body, createdBy: req.user._id };
     Object.assign(productData, normalizeProductUomConfig(productData, productData.unit || 'Box'));
 
     // Validate the flexible attributes against whatever the product's category declares.
@@ -680,7 +700,34 @@ router.post('/', canCreateProduct, async (req, res) => {
       productData.productCode = code;
     }
 
-    const product = await Product.create(productData);
+    // Product and opening stock are saved together: either both exist or neither does.
+    let product;
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        [product] = await Product.create([productData], { session });
+        if (openingStock > 0) {
+          const unit = product.inventoryBaseUom || product.unit || 'Box';
+          await applyStockMovement({
+            operationKey: stockOperationKey('product-opening', product._id, openingWarehouseDoc._id),
+            correlationKey: stockOperationKey('product-opening', product._id),
+            movementType: 'manual_adjustment',
+            phase: 'opening',
+            branch: openingWarehouseDoc.branch,
+            product: product._id,
+            warehouse: openingWarehouseDoc._id,
+            deltas: { totalQty: openingStock, availableQty: openingStock },
+            upsert: true,
+            enteredQuantity: openingStock, enteredUnit: unit, baseQuantity: openingStock, baseUnit: unit, conversionFactor: 1,
+            sourceType: 'ManualStockAdjustment', sourceModel: 'Product', sourceId: product._id, sourceLineId: String(product._id),
+            sourceNumber: product.productCode, actor: req.user._id, occurredAt: new Date(),
+            reason: 'Opening stock entered with the new product',
+          }, { session });
+        }
+      });
+    } finally {
+      await session.endSession();
+    }
 
     // Fire-and-forget: generate image embedding for visual search
     scheduleEmbedding(String(product._id), product.images);
@@ -769,6 +816,9 @@ router.delete('/:id', canDeleteProduct, async (req, res) => {
     const { safeDelete } = await import('../middleware/safeDelete.js');
     const result = await safeDelete(Product, req.params.id, {
       user: req.user,
+      req,
+      // Products are global; the branch is only audit context for the Recycle Bin.
+      branch: req.branchScope || req.branchId || req.user?.defaultBranch,
       module: 'product',
       titleField: 'itemName',
       codeField: 'productCode',
@@ -776,6 +826,30 @@ router.delete('/:id', canDeleteProduct, async (req, res) => {
     res.status(result.status || 200).json(result);
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// PATCH /api/v1/products/:id/access — which companies may see this product, and which
+// details each of them sees. A company without a saved column list sees every detail.
+router.patch('/:id/access', canUpdateProduct, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) return res.status(422).json({ success: false, message: 'Invalid product id.' });
+    const sharedWithAll = req.body?.shared_with_all !== false;
+    const codes = Array.isArray(req.body?.allowed_company_codes) ? req.body.allowed_company_codes : [];
+    const allowedCompanyCodes = sharedWithAll ? [] : [...new Set(codes.map((c) => String(c || '').trim().toUpperCase()).filter(Boolean))];
+    const rawColumns = req.body?.company_columns && typeof req.body.company_columns === 'object' ? req.body.company_columns : {};
+    const companyColumns = sharedWithAll ? {} : Object.fromEntries(
+      allowedCompanyCodes.map((code) => [code, Array.isArray(rawColumns[code]) ? rawColumns[code].map(String) : []])
+    );
+    const product = await Product.findByIdAndUpdate(
+      req.params.id,
+      { $set: { sharedWithAll, allowedCompanyCodes, companyColumns } },
+      { new: true }
+    ).select('-imageEmbedding').lean();
+    if (!product) return res.status(404).json({ success: false, message: 'Product not found.' });
+    return res.json({ success: true, message: 'Product access updated.', data: product });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
   }
 });
 
@@ -898,7 +972,7 @@ router.post('/import/parse', canCreateProduct, (req, res) => {
     const file = req.file;
     try {
       if (multerErr) {
-        const msg = multerErr.code === 'LIMIT_FILE_SIZE' ? 'File is larger than 20 MB.' : multerErr.message;
+        const msg = multerErr.code === 'LIMIT_FILE_SIZE' ? 'File is larger than 60 MB.' : multerErr.message;
         return res.status(400).json({ success: false, message: msg });
       }
       if (!file) return res.status(400).json({ success: false, message: 'No file uploaded (field: "file").' });
@@ -938,6 +1012,89 @@ router.post('/import/save', canCreateProduct, async (req, res) => {
   }
 });
 
+// ── Catalogue PDF -> images for EXISTING products ─────────────────────────────────────
+// Step 1  POST /api/v1/products/catalogue-images/match   multipart field "file" (PDF)
+//         Pulls the pictures out of the PDF, reads the caption near each one and matches it
+//         to an existing product by name. Saves previews only; no product is touched.
+// Step 2  POST /api/v1/products/catalogue-images/apply   JSON { items: [{ productId, imageUrl }] }
+//         Sets the chosen picture as the product's first image. Never creates a product.
+const CATALOGUE_TMP = path.join(UPLOADS_ROOT, 'products', 'catalogue');
+const CATALOGUE_URL = /^\/uploads\/products\/catalogue\/([A-Za-z0-9_-]+)\/([A-Za-z0-9_-]+\.jpg)$/;
+const dropOldCatalogueBatches = async () => {
+  try {
+    for (const d of await fs.promises.readdir(CATALOGUE_TMP)) {
+      const p = path.join(CATALOGUE_TMP, d);
+      const st = await fs.promises.stat(p);
+      if (Date.now() - st.mtimeMs > 24 * 3600 * 1000) await fs.promises.rm(p, { recursive: true, force: true });
+    }
+  } catch { /* folder not created yet */ }
+};
+router.post('/catalogue-images/match', canUploadProductImage, (req, res) => {
+  uploadProductImportFile(req, res, async (multerErr) => {
+    const file = req.file;
+    try {
+      if (multerErr) {
+        const msg = multerErr.code === 'LIMIT_FILE_SIZE' ? 'File is larger than 60 MB.' : multerErr.message;
+        return res.status(400).json({ success: false, message: msg });
+      }
+      if (!file) return res.status(400).json({ success: false, message: 'No file uploaded (field: "file").' });
+      if (path.extname(file.originalname).toLowerCase() !== '.pdf') {
+        return res.status(400).json({ success: false, message: 'Upload a PDF file.' });
+      }
+      await dropOldCatalogueBatches();
+      const batch = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+      const products = await Product.find({}).select('name code images').lean();
+      const result = await matchCatalogueImages(file.path, products, {
+        outDir: path.join(CATALOGUE_TMP, batch),
+        publicBase: `/uploads/products/catalogue/${batch}`,
+      });
+      return res.json({
+        success: true,
+        message: `${result.matches.length} product image(s) found in ${file.originalname}.`,
+        data: { ...result, fileName: file.originalname, productCount: products.length },
+      });
+    } catch (err) {
+      if (!err.status) console.error('Catalogue image match error:', err);
+      return res.status(err.status || 500).json({ success: false, message: err.message });
+    } finally {
+      if (file?.path) fs.promises.unlink(file.path).catch(() => {});
+    }
+  });
+});
+router.post('/catalogue-images/apply', canUpdateProduct, async (req, res) => {
+  try {
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    if (!items.length) return res.status(400).json({ success: false, message: 'No images selected.' });
+    if (items.length > 1000) return res.status(400).json({ success: false, message: 'Apply at most 1000 images at a time.' });
+    const updated = [];
+    const failed = [];
+    for (const it of items) {
+      const m = CATALOGUE_URL.exec(String(it?.imageUrl || ''));
+      if (!m || !mongoose.isValidObjectId(it?.productId)) { failed.push({ productId: it?.productId, message: 'Invalid item.' }); continue; }
+      const src = path.join(CATALOGUE_TMP, m[1], m[2]);
+      const product = await Product.findById(it.productId).select('images').lean();
+      if (!product) { failed.push({ productId: it.productId, message: 'Product not found.' }); continue; }
+      const fileName = `catalogue-${Date.now()}-${Math.round(Math.random() * 1e9)}.jpg`;
+      try {
+        await fs.promises.rename(src, path.join(UPLOADS_ROOT, 'products', fileName));
+      } catch { failed.push({ productId: it.productId, message: 'The extracted image has expired. Upload the PDF again.' }); continue; }
+      const url = `/uploads/products/${fileName}`;
+      // The catalogue picture becomes the main image; any existing images stay after it.
+      const images = [url, ...(product.images || [])];
+      await Product.updateOne({ _id: it.productId }, { $set: { images } });
+      scheduleEmbedding(String(it.productId), images);
+      updated.push(String(it.productId));
+    }
+    return res.json({
+      success: true,
+      message: `${updated.length} product image(s) updated.`,
+      data: { updated: updated.length, failed },
+    });
+  } catch (err) {
+    console.error('Catalogue image apply error:', err);
+    return res.status(err.status || 500).json({ success: false, message: err.message });
+  }
+});
 // POST /api/v1/products/bulk-import — import products from a CSV file + optional image files
 //
 // Multipart form fields:

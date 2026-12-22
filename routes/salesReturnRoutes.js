@@ -11,6 +11,7 @@ import { assertWarehousesInBranch, requireBranch } from '../utils/branchScope.js
 import { generateBranchNumber } from '../utils/branchSequence.js';
 import { requestFingerprint as fingerprintRequest } from '../utils/idempotency.js';
 import { postSubledgerEntry } from '../utils/subledgerPosting.js';
+import { restoreCreditToSalesInvoice } from '../utils/invoiceBalance.js';
 import { approveSalesReturn, validateSalesReturnItems } from '../services/salesReturnService.js';
 import { lockSalesReturnLineage } from '../services/salesReturnLineageService.js';
 import { stableUomSnapshot } from '../services/stockUomService.js';
@@ -462,6 +463,8 @@ router.patch('/:id/reverse', requirePermission('credit.note'), async (req, res) 
           referenceId: current._id,
           createdBy: req.user._id,
         });
+        await restoreCreditToSalesInvoice({ invoiceId: current.invoice, applied: current.invoiceBalanceApplied, session });
+        current.invoiceBalanceApplied = 0;
       }
       current.status = 'reversed';
       current.reversedBy = req.user._id;

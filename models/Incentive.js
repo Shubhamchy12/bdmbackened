@@ -93,7 +93,7 @@ const incentiveSchema = new mongoose.Schema(
     // carries no prices (see services/dealerTargetService.js).
     targetMetric: {
       type: String,
-      enum: ['sales', 'orders', 'visits', 'collections', 'product', 'category'],
+      enum: ['sales', 'orders', 'visits', 'collections', 'leads', 'quotations', 'product', 'category'],
     },
     // Scope for the 'product' / 'category' metrics.
     scopeProducts: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Product' }],
@@ -111,7 +111,9 @@ const incentiveSchema = new mongoose.Schema(
     }],
 
     // Period
-    period: { type: String, enum: ['monthly', 'quarterly', 'half_yearly', 'annual', 'one_time', 'per_event'], default: 'monthly' },
+    // 'daily' / 'weekly' targets repeat inside validFrom..validTo: the target value applies to
+    // each day (or Monday-Sunday week) and progress is measured for the current one.
+    period: { type: String, enum: ['daily', 'weekly', 'monthly', 'quarterly', 'half_yearly', 'annual', 'one_time', 'per_event'], default: 'monthly' },
     validFrom: { type: Date, required: true },
     validTo: { type: Date, required: true },
 

@@ -265,6 +265,50 @@ function catalogueStrategy(lines) {
   return rows.filter((r) => (seen.has(r.code) ? false : seen.add(r.code)));
 }
 
+// ── 2d. Showcase strategy ──────────────────────────────────────────────────────
+// A brochure with one detail page per product (e.g. BDM "Glossy Collection"): a collection
+// title and a stand-alone size line at the top, the product name in large type, then
+// "Surface : Glossy" style labels. Other pages are photos or taglines.
+//
+// A page is a product page when it has a stand-alone size line AND exactly one line that is
+// plausibly a name (letters only, no colon, not the collection title). The rule is
+// deliberately strict so taglines and cover pages are never read as products.
+const SIZE_LINE = /^\d{2,4}\s*[x×*]\s*\d{2,4}(?:\s*[x×*]\s*\d{1,3})?\s*(?:mm|cm)?$/i;
+const COLLECTION_LINE = /\b(collection|series|range|catalogue|catalog)\b/i;
+// The name can be split in two cells by a wide gap ("BELLEZA BEIGE" ... "-END").
+const tidyName = (t) => t.replace(/\s+/g, ' ').replace(/\s+-\s*(?=\S)/g, '-').replace(/-\s+$/, '').trim();
+function showcaseStrategy(lines) {
+  const byPage = new Map();
+  for (const l of lines) { if (!byPage.has(l.page)) byPage.set(l.page, []); byPage.get(l.page).push(l); }
+  const rows = [];
+  const seen = new Set();
+  for (const [, pageLines] of byPage) {
+    const sizeLine = pageLines.find((l) => SIZE_LINE.test(l.text.replace(/\s+/g, ' ').trim()));
+    if (!sizeLine) continue;
+    const collection = pageLines.find((l) => COLLECTION_LINE.test(l.text));
+    const labels = new Map();
+    for (const l of pageLines) {
+      // "Surface : Glossy" arrives as separate cells: "Surface :" then "Glossy".
+      // Several labels can share one line: "Surface : Glossy   Random : 03".
+      for (const m of l.text.matchAll(/([A-Za-z]{3,20})\s*:\s*(.*?)(?=\s+[A-Za-z]{3,20}\s*:|$)/g)) labels.set(m[1].toLowerCase(), m[2].trim());
+    }
+    const candidates = pageLines.filter((l) => l !== sizeLine && l !== collection
+      && !l.text.includes(':')
+      && /[A-Za-z]{3}/.test(l.text) && !/\d{3,}/.test(l.text)
+      && l.text === l.text.toUpperCase());
+    if (candidates.length !== 1) continue;
+    const name = tidyName(candidates[0].text);
+    if (!name || seen.has(name.toLowerCase())) continue;
+    seen.add(name.toLowerCase());
+    const row = { name, size: sizeLine.text.replace(/\s+/g, '') };
+    const surface = labels.get('surface') || labels.get('finish');
+    if (surface) row.finish = surface;
+    else if (collection) row.finish = collection.text.replace(COLLECTION_LINE, '').trim();
+    if (collection) row.description = collection.text.trim();
+    rows.push(row);
+  }
+  return rows;
+}
 // ── 3. Entry point ────────────────────────────────────────────────────────────
 const usefulCount = (rows) => rows.filter((r) => r.name && Object.keys(r).some((k) => k !== 'name' && k !== 'description' && r[k])).length;
 
@@ -286,6 +330,7 @@ export async function pdfToRows(filePath, { headerToFieldKey }) {
     { layout: 'table', rows: tableStrategy(lines, headerToFieldKey, boiler) },
     { layout: 'cards', rows: cardStrategy(lines, headerToFieldKey, boiler) },
     { layout: 'catalogue', rows: catalogueStrategy(lines) },
+    { layout: 'showcase', rows: showcaseStrategy(lines) },
   ].sort((a, b) => usefulCount(b.rows) - usefulCount(a.rows));
   const best = candidates[0];
   if (!usefulCount(best.rows)) {

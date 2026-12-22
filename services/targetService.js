@@ -4,6 +4,8 @@ import SalesOrder from '../models/SalesOrder.js';
 import DealerVisit from '../models/DealerVisit.js';
 import Payment from '../models/Payment.js';
 import User from '../models/User.js';
+import Lead from '../models/Lead.js';
+import Quotation from '../models/Quotation.js';
 
 /**
  * targetService — single source of truth for Sales Executive targets (SOW 18.7).
@@ -18,14 +20,45 @@ import User from '../models/User.js';
  * sees, computed the same way on both sides.
  */
 
-export const TARGET_METRICS = ['sales', 'orders', 'visits', 'collections'];
+export const TARGET_METRICS = ['sales', 'orders', 'visits', 'collections', 'leads', 'quotations'];
+export const TARGET_PERIODS = ['daily', 'weekly', 'monthly', 'quarterly', 'half_yearly', 'annual', 'one_time'];
 
 export const METRIC_META = {
   sales: { label: 'Sales Value', unit: 'currency', triggerEvent: 'monthly_sales' },
   orders: { label: 'Order Count', unit: 'count', triggerEvent: 'order_created' },
   visits: { label: 'Dealer Visits', unit: 'count', triggerEvent: 'target_achieved' },
   collections: { label: 'Collections', unit: 'currency', triggerEvent: 'collection_target' },
+  leads: { label: 'Leads Generated', unit: 'count', triggerEvent: 'target_achieved' },
+  quotations: { label: 'Quotations Created', unit: 'count', triggerEvent: 'target_achieved' },
 };
+
+// Same business clock as the attendance routes (IST unless configured).
+const TZ_MS = (() => {
+  const parsed = Number.parseInt(process.env.BUSINESS_TZ_OFFSET_MINUTES, 10);
+  return (Number.isFinite(parsed) ? parsed : 330) * 60000;
+})();
+
+/**
+ * The window progress is measured over. Monthly/quarterly/annual rules use their whole
+ * validity window, exactly as before. Daily and weekly rules repeat: the target applies to
+ * the current business day, or the current Monday-to-Sunday week, clipped to the window.
+ */
+export function measurementWindow(rule, now = new Date()) {
+  const from = new Date(rule.validFrom);
+  const to = new Date(rule.validTo);
+  if (rule.period !== 'daily' && rule.period !== 'weekly') return { from, to, repeating: false };
+  const local = new Date(now.getTime() + TZ_MS);
+  let startMs = Date.UTC(local.getUTCFullYear(), local.getUTCMonth(), local.getUTCDate()) - TZ_MS;
+  let lengthDays = 1;
+  if (rule.period === 'weekly') {
+    const weekday = (local.getUTCDay() + 6) % 7; // Monday = 0
+    startMs -= weekday * 86400000;
+    lengthDays = 7;
+  }
+  const start = new Date(Math.max(startMs, from.getTime()));
+  const end = new Date(Math.min(startMs + lengthDays * 86400000 - 1, to.getTime()));
+  return { from: start, to: end < start ? start : end, repeating: true };
+}
 
 // Sales targets keep the historical trigger events so rules created before
 // `targetMetric` existed keep working and stay editable.
@@ -135,6 +168,17 @@ export async function computeAchievement({ branchId, executiveId, metric, from, 
         checkInAt: window,
       });
 
+    case 'leads':
+      return Lead.countDocuments({ branch, createdBy: executive, createdAt: window });
+
+    case 'quotations':
+      return Quotation.countDocuments({
+        branch,
+        createdBy: executive,
+        createdAt: window,
+        status: { $nin: ['cancelled', 'rejected'] },
+      });
+
     case 'collections': {
       const [row] = await Payment.aggregate([
         {
@@ -206,13 +250,14 @@ export async function expandRule({ rule, branchId, executiveDirectory, now = new
   const shared = explicit.length !== 1;
   const executiveIds = explicit.length ? explicit : [...executiveDirectory.keys()];
 
+  const measured = measurementWindow(rule, now);
   return Promise.all(executiveIds.map(async (executiveId) => {
     const achievedValue = await computeAchievement({
       branchId,
       executiveId,
       metric,
-      from: rule.validFrom,
-      to: rule.validTo,
+      from: measured.from,
+      to: measured.to,
     });
     const progress = progressOf(rule.targetValue, achievedValue);
     const executive = executiveDirectory.get(String(executiveId)) || null;
@@ -229,6 +274,10 @@ export async function expandRule({ rule, branchId, executiveDirectory, now = new
       period: rule.period,
       startDate: rule.validFrom,
       endDate: rule.validTo,
+      // For daily/weekly targets: the day or week the achievement was measured over.
+      measuredFrom: measured.from,
+      measuredTo: measured.to,
+      repeating: measured.repeating,
       bonusOnTarget: round2(rule.bonusOnTarget),
       notes: rule.remarks || '',
       ruleStatus: rule.status,
@@ -299,15 +348,19 @@ export async function listMyTargetProgress({ branchId, executiveId, now = new Da
 
   return Promise.all(rules.map(async (rule) => {
     const metric = metricOf(rule);
+    const measured = measurementWindow(rule, now);
     const achievedValue = await computeAchievement({
       branchId,
       executiveId,
       metric,
-      from: rule.validFrom,
-      to: rule.validTo,
+      from: measured.from,
+      to: measured.to,
     });
     const progress = progressOf(rule.targetValue, achievedValue);
     return {
+      measuredFrom: measured.from,
+      measuredTo: measured.to,
+      repeating: measured.repeating,
       incentiveId: rule._id,
       incentiveName: rule.incentiveName,
       targetMetric: metric,
@@ -386,7 +439,7 @@ export async function buildRulePayload(body, { partial = false } = {}) {
   }
 
   if (has('period')) {
-    const allowed = ['monthly', 'quarterly', 'half_yearly', 'annual', 'one_time'];
+    const allowed = TARGET_PERIODS;
     if (!allowed.includes(body.period)) {
       throw fail(422, `period must be one of: ${allowed.join(', ')}.`, 'INVALID_PERIOD');
     }

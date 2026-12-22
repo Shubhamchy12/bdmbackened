@@ -16,7 +16,7 @@ import Leave from '../models/Leave.js';
 import Branch from '../models/Branch.js';
 import { protect, requirePermission, requireAnyPermission } from '../middleware/auth.js';
 import { requireBranch } from '../utils/branchScope.js';
-import { getDashboardReport } from '../services/dashboardReport.js';
+import { getDashboardReport, getCompanyComparison } from '../services/dashboardReport.js';
 
 const router = Router();
 router.use(protect);
@@ -37,6 +37,8 @@ const dateFilter = (from, to, field = 'createdAt') => {
 // ═══════════════════════════════════════════════════════
 // OWNER DASHBOARD KPIs
 // ═══════════════════════════════════════════════════════
+// Side-by-side KPIs for several companies (owners and super admins).
+router.get('/dashboard/companies', requirePermission('dashboard.view'), getCompanyComparison);
 router.get('/dashboard', requirePermission('dashboard.view'), async (req, res) => {
   try {
     return await getDashboardReport(req, res);

@@ -26,10 +26,13 @@ router.patch('/:id/complete', requirePermission('delivery.complete'));
 router.patch('/:id/fail', requirePermission('delivery.fail'));
 
 const terminalStatuses = ['delivered', 'partially_delivered', 'failed'];
-const isSupervisor = user => String(user?.role ?? '').toLowerCase() === 'supervisor';
+// Staff who assign deliveries (owner, admin, warehouse manager, supervisor) see every delivery
+// in the branch. Everyone else, such as a delivery executive, sees only their own.
+const canSeeAllDeliveries = user => String(user?.role ?? '').toLowerCase() === 'supervisor'
+  || userHasPermission(user, 'delivery.assignment');
 const deliveryScope = req => ({
   branch: req.branchScope,
-  ...(!isSupervisor(req.user) ? { deliveryExecutive: req.user._id } : {}),
+  ...(!canSeeAllDeliveries(req.user) ? { deliveryExecutive: req.user._id } : {}),
 });
 const findAccessibleDelivery = (req, id) => Delivery.findOne({ _id: id, ...deliveryScope(req) });
 const safeDelivery = value => {

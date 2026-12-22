@@ -144,6 +144,38 @@ export const resolveBranchContext = async (req, res, next) => {
       return next();
     }
 
+    // Several branches (X-Branch-Id: id1,id2,...). Same read-wide context as "All
+    // Branches", but limited to the picked set. A write still needs one concrete
+    // branch: it goes to the FIRST id in the list, which the UI shows as the
+    // working branch.
+    if (String(headerBranchId || '').includes(',')) {
+      const pickedIds = [...new Set(String(headerBranchId).split(',').map((id) => id.trim()).filter(Boolean))];
+      if (pickedIds.some((id) => !mongoose.isValidObjectId(id))) {
+        return res.status(400).json({ success: false, message: 'Invalid branch context.' });
+      }
+      if (!req.hasGlobalBranchAccess && pickedIds.some((id) => !assignedIds.includes(id))) {
+        return res.status(403).json({ success: false, message: 'You are not assigned to one of the selected branches.' });
+      }
+      const active = (await Branch.find({ _id: { $in: pickedIds }, status: 'active' }).select('_id').lean())
+        .map((branch) => String(branch._id));
+      const scopedIds = withinCompany(pickedIds.filter((id) => active.includes(id)));
+      if (!scopedIds.length) {
+        return res.status(403).json({ success: false, message: 'None of the selected branches are available.' });
+      }
+      req.allBranches = true;
+      req.multiBranch = true;
+      req.branch = { ...ALL_BRANCHES_CONTEXT, name: `${scopedIds.length} selected branches` };
+      req.branchIds = scopedIds;
+      req.branchScope = { $in: scopedIds.map((id) => new mongoose.Types.ObjectId(String(id))) };
+      if (MUTATING_METHODS.has(req.method)) {
+        const working = await Branch.findOne({ _id: scopedIds[0], status: 'active' }).lean();
+        if (working) {
+          req.branchId = working._id;
+          req.writeBranch = working;
+        }
+      }
+      return next();
+    }
     if (headerBranchId) {
       if (!mongoose.isValidObjectId(headerBranchId)) {
         return res.status(400).json({ success: false, message: 'Invalid branch context.' });

@@ -135,12 +135,10 @@ router.post('/', async (req, res) => {
     data.dispatchNumber = await generateBranchNumber(req.branchId, 'dispatch', data.dispatchDate || new Date());
     data.totalOrders = data.orders.length;
     const dispatch = await Dispatch.create(data);
-    if (salesOrderIds.length) {
-      await SalesOrder.updateMany(
-        { _id: { $in: salesOrderIds }, branch: req.branchScope },
-        { $set: { status: 'partial_dispatch' } }
-      );
-    }
+    // Order status is NOT changed here. Stock is consumed and orders move to
+    // dispatched / delivered only through the pick list, dispatch trip and delivery
+    // workflow. Changing it here would show an order as dispatched while its stock
+    // is still reserved in the warehouse.
     await dispatch.populate('deliveryExecutive', 'name phone email status');
     res.status(201).json({ success: true, message: `Dispatch ${dispatch.dispatchNumber} planned.`, data: dispatch });
   } catch (e) { res.status(e.status || (['CastError', 'ValidationError'].includes(e.name) ? 422 : 500)).json({ success: false, message: e.message }); }
@@ -191,13 +189,7 @@ router.patch('/:id/status', async (req, res) => {
       updates,
       { new: true, runValidators: true }
     ).populate('deliveryExecutive', 'name phone email status');
-    // If completed, mark all linked SOs as dispatched
-    if ((status === 'completed' || status === 'in_transit') && salesOrderIds.length) {
-      await SalesOrder.updateMany(
-        { _id: { $in: salesOrderIds }, branch: req.branchScope },
-        { $set: { status: status === 'completed' ? 'delivered' : 'dispatched' } }
-      );
-    }
+    // Linked sales orders are deliberately left alone; see the note in POST /.
     res.json({ success: true, message: `Status → ${status}`, data: dispatch });
   } catch (e) { res.status(e.status || (['CastError', 'ValidationError'].includes(e.name) ? 422 : 500)).json({ success: false, message: e.message }); }
 });

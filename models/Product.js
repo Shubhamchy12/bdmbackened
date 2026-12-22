@@ -35,6 +35,15 @@ const productSchema = new mongoose.Schema(
     // entered value. This is what carries the other eighteen verticals without adding
     // a column per vertical.
     attributes: { type: Map, of: mongoose.Schema.Types.Mixed, default: undefined },
+    // Product Management form: the product type chosen in Step 1 (tiles, granite, marble...)
+    // and the type-specific / admin-added specifications entered with it. Stored as-is,
+    // separate from `attributes`, which is validated against the category definitions.
+    categoryType: { type: String, trim: true, default: '' },
+    specifications: { type: mongoose.Schema.Types.Mixed, default: undefined },
+    // Product Access: which companies may see this product and which details each sees.
+    sharedWithAll: { type: Boolean, default: true },
+    allowedCompanyCodes: { type: [String], default: undefined },
+    companyColumns: { type: mongoose.Schema.Types.Mixed, default: undefined },
 
     // Tile-specific fields
     tileSize: { type: String, trim: true, default: '' },
@@ -43,7 +52,8 @@ const productSchema = new mongoose.Schema(
     surface: { type: String, trim: true, default: '' },
     colour: { type: String, trim: true, default: '' },
     design: { type: String, trim: true, default: '' },
-    grade: { type: String, enum: ['', 'A', 'B', 'C'], default: '' },
+    // Free text: the product form lets staff add their own grade values.
+    grade: { type: String, trim: true, default: '' },
     collection: { type: String, trim: true, default: '' },
 
     // Additional tile-industry fields
