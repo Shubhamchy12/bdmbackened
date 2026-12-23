@@ -9,6 +9,8 @@ import DealerEmployee from '../models/DealerEmployee.js';
 import Incentive from '../models/Incentive.js';
 import Supplier from '../models/Supplier.js';
 import Warehouse from '../models/Warehouse.js';
+import Employee from '../models/Employee.js';
+import HrmsSettings from '../models/HrmsSettings.js';
 import ExpenseCategory from '../models/ExpenseCategory.js';
 import Vehicle from '../models/Vehicle.js';
 import User from '../models/User.js';
@@ -146,10 +148,45 @@ warehouseRouter.get('/', async (req, res) => {
     if (region) filter.region = region;
     const [items, total] = await Promise.all([
       Warehouse.find(filter).sort({ name: 1 }).skip((p - 1) * l).limit(l)
-        .populate('region', 'name').populate('branch', 'branchCode name').lean(),
+        .populate('region', 'name').populate('branch', 'branchCode name')
+        .populate('manager', 'empId name designation department mobile email shift').lean(),
       Warehouse.countDocuments(filter),
     ]);
     res.json({ success: true, data: items, pagination: { currentPage: p, totalPages: Math.ceil(total / l), totalItems: total, itemsPerPage: l } });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+});
+
+// Every warehouse type already used, for the Type dropdown (users can add new ones).
+warehouseRouter.get('/types', async (req, res) => {
+  try {
+    const types = (await Warehouse.distinct('type')).filter(Boolean).sort();
+    res.json({ success: true, data: types });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+});
+
+// Employees of this branch who can be picked as warehouse manager, with the branch's
+// working hours from HRMS settings. Contact fields only; no salary or ID documents.
+warehouseRouter.get('/manager-options', async (req, res) => {
+  try {
+    const filter = { branchId: req.branchScope, status: { $in: ['Active', 'On Notice'] } };
+    if (req.query.search) {
+      const rx = new RegExp(String(req.query.search).slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      filter.$or = [{ name: rx }, { empId: rx }, { mobile: rx }, { designation: rx }];
+    }
+    const [employees, settings] = await Promise.all([
+      Employee.find(filter)
+        .select('empId name designation department mobile email shift employmentType')
+        .sort({ name: 1 }).limit(50).lean(),
+      req.branchId ? HrmsSettings.findOne({ branch: req.branchId })
+        .select('defaultShiftStart defaultShiftEnd lunchBreakMinutes weeklyOffs').lean() : null,
+    ]);
+    const workingHours = {
+      start: settings?.defaultShiftStart || '09:00',
+      end: settings?.defaultShiftEnd || '18:00',
+      lunchBreakMinutes: settings?.lunchBreakMinutes ?? 60,
+      weeklyOffs: settings?.weeklyOffs || ['Sunday'],
+    };
+    res.json({ success: true, data: employees, workingHours });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 });
 
@@ -178,7 +215,8 @@ warehouseRouter.put('/:id', async (req, res) => {
       { new: true, runValidators: true }
     )
       .populate('region', 'name')
-      .populate('branch', 'branchCode name');
+      .populate('branch', 'branchCode name')
+      .populate('manager', 'empId name designation department mobile email shift');
     if (!wh) return res.status(404).json({ success: false, message: 'Warehouse not found.' });
     res.json({ success: true, message: 'Warehouse updated.', data: wh });
   } catch (e) {
