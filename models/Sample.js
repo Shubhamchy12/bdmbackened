@@ -16,7 +16,9 @@ const sampleSchema = new mongoose.Schema(
 
     // Issued to
     issuedTo: { type: String, required: true }, // name of person/company
-    issuedToType: { type: String, enum: ['dealer', 'architect', 'builder', 'customer', 'contractor', 'interior_designer'], default: 'customer' },
+    // Free text so users can add their own types from the Issue Sample form
+    // (dealer, architect, builder, customer, contractor, interior_designer, ...).
+    issuedToType: { type: String, trim: true, maxlength: 60, default: 'customer' },
     issuedToContact: { type: String, default: '' },
     dealer: { type: mongoose.Schema.Types.ObjectId, ref: 'Dealer' },
     customer: { type: mongoose.Schema.Types.ObjectId, ref: 'Customer' },

@@ -39,9 +39,49 @@ router.get('/stats', requirePermission('stock.view'), async (req, res) => {
 });
 
 // POST /api/v1/samples — issue sample
+// GET /api/v1/samples/issued-to-types: every type already used, for the type dropdown.
+router.get('/issued-to-types', requirePermission('stock.view'), async (req, res) => {
+  try {
+    const types = (await Sample.distinct('issuedToType')).filter(Boolean).sort();
+    res.json({ success: true, data: types });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+});
+
+// GET /api/v1/samples/recipients?type=&search=: people samples were issued to before,
+// newest first, so a repeat recipient's details fill in automatically.
+router.get('/recipients', requirePermission('stock.view'), async (req, res) => {
+  try {
+    const match = { issuedTo: { $nin: [null, ''] } };
+    if (req.query.type) match.issuedToType = String(req.query.type);
+    if (req.query.search) {
+      const term = String(req.query.search).slice(0, 100).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      match.issuedTo = { $regex: term, $options: 'i' };
+    }
+    const data = await Sample.aggregate([
+      { $match: match },
+      { $sort: { createdAt: -1 } },
+      { $group: {
+        _id: { $toLower: '$issuedTo' },
+        issuedTo: { $first: '$issuedTo' },
+        issuedToType: { $first: '$issuedToType' },
+        issuedToContact: { $first: '$issuedToContact' },
+        dealer: { $first: '$dealer' },
+        customer: { $first: '$customer' },
+        lastIssued: { $first: '$createdAt' },
+      } },
+      { $sort: { lastIssued: -1 } },
+      { $limit: 20 },
+      { $project: { _id: 0 } },
+    ]);
+    res.json({ success: true, data });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+});
+
 router.post('/', requirePermission('stock.view'), async (req, res) => {
   try {
     const data = { ...req.body, issuedBy: req.user._id };
+    // Optional links; an empty value must not reach the ObjectId cast.
+    for (const ref of ['dealer', 'customer', 'warehouse']) if (!data[ref]) delete data[ref];
     const count = await Sample.countDocuments();
     data.sampleNumber = `SMP-${String(count + 1).padStart(5, '0')}`;
     if (data.product) {
