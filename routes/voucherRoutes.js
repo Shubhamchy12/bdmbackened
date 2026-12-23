@@ -173,6 +173,44 @@ router.put('/bank-accounts/:id', requirePermission('finance.management'), async 
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 });
 
+// GET /api/v1/vouchers/balances/summary: money on hand for the dashboard Amount box.
+// Two path segments so it is not captured by GET /:id above.
+//   banks: every active bank account with its running currentBalance (kept in step
+//          by posted vouchers, see the voucher create/update handlers above).
+//   cash:  posted voucher lines on a cash account, Dr - Cr. There is no stored
+//          cash balance, so this is the cash book total.
+router.get('/balances/summary', requirePermission('finance.management'), async (req, res) => {
+  try {
+    const [banks, cashRows] = await Promise.all([
+      BankAccount.find({ isActive: true })
+        .select('accountName bankName accountNumber accountType currentBalance isDefault')
+        .sort({ isDefault: -1, accountName: 1 })
+        .lean(),
+      Voucher.aggregate([
+        { $match: { status: 'posted' } },
+        { $unwind: '$entries' },
+        { $match: { 'entries.accountType': 'cash' } },
+        { $group: { _id: null, debit: { $sum: '$entries.debit' }, credit: { $sum: '$entries.credit' } } },
+      ]),
+    ]);
+    const cash = (cashRows[0]?.debit || 0) - (cashRows[0]?.credit || 0);
+    const data = {
+      banks: banks.map((bank) => ({
+        _id: bank._id,
+        accountName: bank.accountName,
+        bankName: bank.bankName,
+        // Last 4 digits only; the full number is not needed on a dashboard.
+        accountLast4: String(bank.accountNumber || '').slice(-4),
+        accountType: bank.accountType,
+        balance: bank.currentBalance || 0,
+      })),
+      cash,
+    };
+    data.total = data.banks.reduce((sum, bank) => sum + bank.balance, 0) + cash;
+    res.json({ success: true, data });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+});
+
 // GET /api/v1/vouchers/cash-bank-book — transactions for a bank/cash account
 router.get('/cash-bank-book/entries', requirePermission('finance.management'), async (req, res) => {
   try {

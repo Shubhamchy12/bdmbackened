@@ -389,7 +389,9 @@ const buildPurchase = async (scopeMatch, periods, user) => {
   const canReadGrn = hasAnyPermission(user, ['grn.entry', 'reports.purchase']);
   const canReadReturns = hasAnyPermission(user, ['debit.note', 'reports.purchase']);
   const canReadSupplierLedger = hasAnyPermission(user, ['supplier.ledger', 'reports.purchase']);
-  const [poStatuses, grnStatuses, returns, supplierBalances] = await Promise.all([
+  // Purchase value raised today / this month: every PO except draft, rejected or cancelled.
+  const livePurchase = { ...scopeMatch, status: { $nin: ['draft', 'rejected', 'cancelled'] } };
+  const [poStatuses, grnStatuses, returns, supplierBalances, purchaseValue] = await Promise.all([
     canReadPurchaseOrders ? PurchaseOrder.aggregate([{ $match: scopeMatch }, { $group: { _id: '$status', count: { $sum: 1 } } }]) : Promise.resolve([]),
     canReadGrn ? GRN.aggregate([{ $match: scopeMatch }, { $group: { _id: '$status', count: { $sum: 1 } } }]) : Promise.resolve([]),
     canReadReturns ? PurchaseReturn.aggregate([
@@ -402,7 +404,18 @@ const buildPurchase = async (scopeMatch, periods, user) => {
       { $match: { outstanding: { $gt: 0 } } },
       { $sort: { outstanding: -1 } },
     ]) : Promise.resolve([]),
+    canReadPurchaseOrders ? PurchaseOrder.aggregate([
+      { $match: { ...livePurchase, ...periodMatch('poDate', periods.monthStart, periods.nextMonthStart) } },
+      { $facet: {
+        month: [{ $group: { _id: null, total: { $sum: '$grandTotal' }, count: { $sum: 1 } } }],
+        today: [
+          { $match: periodMatch('poDate', periods.today, periods.tomorrow) },
+          { $group: { _id: null, total: { $sum: '$grandTotal' }, count: { $sum: 1 } } },
+        ],
+      } },
+    ]) : Promise.resolve([]),
   ]);
+  const purchaseTotals = purchaseValue[0] || {};
   const po = countById(poStatuses);
   const grn = countById(grnStatuses);
   const warnings = ['Supplier invoice and scheme-due KPIs are unavailable because no dashboard-safe branch-owned source exists for those legacy features.'];
@@ -411,6 +424,10 @@ const buildPurchase = async (scopeMatch, periods, user) => {
   if (!canReadSupplierLedger) warnings.push('Supplier outstanding is hidden because supplier-ledger or purchase-report permission is required.');
   return {
     available: true,
+    todayPurchase: canReadPurchaseOrders ? sumMetric(purchaseTotals.today) : null,
+    todayPurchaseOrders: canReadPurchaseOrders ? sumMetric(purchaseTotals.today, 'count') : null,
+    monthPurchase: canReadPurchaseOrders ? sumMetric(purchaseTotals.month) : null,
+    monthPurchaseOrders: canReadPurchaseOrders ? sumMetric(purchaseTotals.month, 'count') : null,
     pendingPurchaseOrders: canReadPurchaseOrders ? (po.draft || 0) + (po.pending_approval || 0) : null,
     approvedPurchaseOrders: canReadPurchaseOrders ? po.approved || 0 : null,
     goodsInTransit: canReadPurchaseOrders ? (po.sent || 0) + (po.partial_received || 0) : null,
