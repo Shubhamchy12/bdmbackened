@@ -17,7 +17,7 @@ import {
   sha256,
   validateStrongPassword,
 } from '../utils/authSecurity.js';
-import { sendPasswordResetEmail } from '../services/mailService.js';
+import { sendPasswordChangedEmail, sendPasswordResetEmail } from '../services/mailService.js';
 import { logAuthEvent } from '../middleware/activityLogger.js';
 
 const router = Router();
@@ -512,10 +512,9 @@ router.post('/forgot-password', passwordResetLimiter, async (req, res) => {
     if (!user) return res.json(response);
 
     const resetToken = randomToken();
+    const expiresInMinutes = numberFromEnv('PASSWORD_RESET_EXPIRE_MINUTES', 30);
     user.passwordResetTokenHash = sha256(resetToken);
-    user.passwordResetExpiresAt = new Date(
-      Date.now() + numberFromEnv('PASSWORD_RESET_EXPIRE_MINUTES', 30) * 60 * 1000
-    );
+    user.passwordResetExpiresAt = new Date(Date.now() + expiresInMinutes * 60 * 1000);
     await user.save({ validateBeforeSave: false });
 
     const frontendUrl = String(process.env.FRONTEND_URL || 'http://localhost:5173')
@@ -523,8 +522,12 @@ router.post('/forgot-password', passwordResetLimiter, async (req, res) => {
       .trim()
       .replace(/\/$/, '');
     const resetUrl = `${frontendUrl}/reset-password/${encodeURIComponent(resetToken)}`;
+    // The response stays generic either way (no account enumeration); the outcome is
+    // logged so a mail setup problem shows up in the server logs.
     try {
-      await sendPasswordResetEmail({ email: user.email, name: user.name, resetUrl });
+      const result = await sendPasswordResetEmail({ email: user.email, name: user.name, resetUrl, expiresInMinutes });
+      if (result?.sent) console.log(`[mail] Password reset email sent via ${result.via}.`);
+      else console.warn(`[mail] Password reset email NOT sent: ${result?.reason || 'unknown'}.`);
     } catch (error) {
       console.error('Password reset email error:', error.message);
     }
@@ -587,6 +590,11 @@ router.post('/reset-password', passwordResetLimiter, async (req, res) => {
     }
 
     clearRefreshCookie(res);
+    // Fire-and-forget: a mail failure must not undo or block a completed reset.
+    if (updatedUser.email) {
+      sendPasswordChangedEmail({ email: updatedUser.email, name: updatedUser.name })
+        .catch((error) => console.error('Password changed email error:', error.message));
+    }
     return res.json({ success: true, message: 'Password reset successfully. Please login.' });
   } catch (error) {
     console.error('Reset password error:', error.message);
