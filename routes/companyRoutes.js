@@ -37,8 +37,13 @@ router.use(protect);
 // administration, and the payload is only what the switcher needs to render.
 router.get('/lookup', async (req, res) => {
   try {
+    // A user with companies assigned in User Management sees only those; owners,
+    // super admins and users with no company assigned keep the full list.
+    const isGlobal = ['owner', 'super_admin'].includes(req.user?.role);
+    const assigned = (req.user?.assignedCompanies || []).map(String).filter(Boolean);
+    const scope = !isGlobal && assigned.length ? { _id: { $in: assigned } } : {};
     // pan / state / pinCode let the Branch form fill a branch's tax identity from its company.
-    const companies = await Company.find({ status: 'active' })
+    const companies = await Company.find({ status: 'active', ...scope })
       .select('legalName tradeName gstin pan state stateCode address city pinCode phone email status isDefault')
       .sort({ isDefault: -1, legalName: 1 })
       .lean();
