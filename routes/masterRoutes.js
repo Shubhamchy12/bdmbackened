@@ -149,6 +149,7 @@ warehouseRouter.get('/', async (req, res) => {
     const [items, total] = await Promise.all([
       Warehouse.find(filter).sort({ name: 1 }).skip((p - 1) * l).limit(l)
         .populate('region', 'name').populate('branch', 'branchCode name')
+        .populate('company', 'legalName tradeName gstin')
         .populate('manager', 'empId name designation department mobile email shift').lean(),
       Warehouse.countDocuments(filter),
     ]);
@@ -194,6 +195,8 @@ warehouseRouter.post('/', async (req, res) => {
   try {
     const { branch, ...input } = req.body;
     const data = { ...input, branch: req.branchId, createdBy: req.user._id };
+    // Optional links; an empty value must not reach the ObjectId cast.
+    for (const ref of ['company', 'manager', 'region']) if (!data[ref]) delete data[ref];
     if (!data.warehouseCode) {
       const count = await Warehouse.countDocuments({ branch: req.branchScope });
       data.warehouseCode = `WH${String(count + 1).padStart(4, '0')}`;
@@ -216,6 +219,7 @@ warehouseRouter.put('/:id', async (req, res) => {
     )
       .populate('region', 'name')
       .populate('branch', 'branchCode name')
+      .populate('company', 'legalName tradeName gstin')
       .populate('manager', 'empId name designation department mobile email shift');
     if (!wh) return res.status(404).json({ success: false, message: 'Warehouse not found.' });
     res.json({ success: true, message: 'Warehouse updated.', data: wh });

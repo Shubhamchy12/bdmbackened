@@ -5,6 +5,8 @@ const warehouseSchema = new mongoose.Schema(
     warehouseCode:  { type: String, trim: true },
     name:           { type: String, required: true, trim: true },
     branch:         { type: mongoose.Schema.Types.ObjectId, ref: 'Branch', index: true },
+    // Company (legal entity) the warehouse belongs to.
+    company:        { type: mongoose.Schema.Types.ObjectId, ref: 'Company', index: true },
     // Free text so users can add their own warehouse types (main, branch, transit, godown, ...).
     type:           { type: String, trim: true, maxlength: 60, default: 'main' },
     address:        { type: String, trim: true, default: '' },
