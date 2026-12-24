@@ -32,7 +32,7 @@ router.use(protect);
 // Reads work with "All Branches" selected, writes need one concrete branch.
 router.use(requireBranch);
 
-const canView = requireAnyPermission('product.master', 'products.create', 'products.update', 'products.delete');
+const canView = requireAnyPermission('product.master', 'products.view', 'products.create', 'products.update', 'products.delete');
 const canPrint = requireAnyPermission('products.update', 'grn.entry');
 const canEditSettings = requireAnyPermission('products.update');
 

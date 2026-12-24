@@ -116,11 +116,21 @@ export const protect = async (req, res, next) => {
   }
 };
 
+// Product write rights a role may never hold, whatever its saved permission list says.
+// A Sales Executive only views products; any product grant they still carry (e.g. an
+// old custom list with product.master) counts as view-only.
+const PRODUCT_WRITE_PERMISSIONS = ['product.master', 'products.create', 'products.update', 'products.delete'];
+const ROLE_DENIED_PERMISSIONS = {
+  sales_executive: PRODUCT_WRITE_PERMISSIONS,
+};
+
 export const userHasPermission = (user, permission) => {
   if (!user || !permission) return false;
   if (user.role === 'super_admin' || user.role === 'owner') return true;
 
   const perms = user.permissions || [];
+  if (permission === 'products.view' && PRODUCT_WRITE_PERMISSIONS.some((id) => perms.includes(id))) return true;
+  if (ROLE_DENIED_PERMISSIONS[user.role]?.includes(permission)) return false;
   const mod = permission.split('.')[0];
   const hasLegacyAlias = Object.entries(LEGACY_PERMISSION_ALIASES)
     .some(([legacy, aliases]) => perms.includes(legacy) && aliases.includes(permission));

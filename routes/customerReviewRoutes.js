@@ -25,16 +25,13 @@ import {
  * always req.user; nothing about identity is read from the request body.
  *
  * Duplicate rules
- *  - With a mobile: one review per normalised mobile across ALL sales executives
- *    (unique partial index, so concurrent requests cannot both succeed).
- *  - Without a mobile: the same SE cannot save the same normalised name (lower-case,
- *    collapsed spaces) with no mobile again within DUPLICATE_NAME_WINDOW_DAYS days.
- *    This check is a query, not an index, so two truly simultaneous requests could both pass.
+ *  - Mobile is mandatory and only 5-star reviews are accepted. One review per normalised
+ *    mobile across ALL sales executives (unique partial index, so concurrent requests
+ *    cannot both succeed). Older records without a mobile or with lower ratings stay readable.
  */
 const router = Router();
 router.use(protect);
 
-const DUPLICATE_NAME_WINDOW_DAYS = 30;
 const DUPLICATE_MESSAGE = 'This customer has already given a review';
 
 const normaliseName = (value) => String(value || '').trim().replace(/\s+/g, ' ');
@@ -118,17 +115,15 @@ router.post('/', requirePermission('review.entry'), (req, res) => {
       }
 
       const rawMobile = String(req.body.customerMobile ?? '').trim();
-      let customerMobile;
-      if (rawMobile) {
-        customerMobile = parseMobile(rawMobile);
-        if (!customerMobile || !/^[6-9]\d{9}$/.test(customerMobile)) {
-          return reject(422, 'Enter a valid 10-digit Indian mobile number, or leave it blank.');
-        }
+      if (!rawMobile) return reject(422, 'Customer mobile number is required.');
+      const customerMobile = parseMobile(rawMobile);
+      if (!customerMobile || !/^[6-9]\d{9}$/.test(customerMobile)) {
+        return reject(422, 'Enter a valid 10-digit Indian mobile number.');
       }
 
       const ratingText = String(req.body.rating ?? '').trim();
       const rating = Number(ratingText);
-      if (!/^[1-5]$/.test(ratingText)) return reject(422, 'Rating must be a whole number from 1 to 5.');
+      if (ratingText !== '5') return reject(422, 'Only 5-star reviews can be recorded.');
 
       const reviewText = String(req.body.reviewText ?? '').trim();
       if (reviewText.length > MAX_REVIEW_TEXT_LENGTH) {
@@ -136,18 +131,7 @@ router.post('/', requirePermission('review.entry'), (req, res) => {
       }
 
       const key = nameKey(customerName);
-      if (customerMobile) {
-        if (await CustomerReview.exists({ customerMobile })) return reject(409, DUPLICATE_MESSAGE);
-      } else {
-        const since = new Date(Date.now() - DUPLICATE_NAME_WINDOW_DAYS * 24 * 3600 * 1000);
-        const duplicate = await CustomerReview.exists({
-          salesExecutive: req.user._id,
-          customerNameKey: key,
-          customerMobile: { $exists: false },
-          createdAt: { $gte: since },
-        });
-        if (duplicate) return reject(409, DUPLICATE_MESSAGE);
-      }
+      if (await CustomerReview.exists({ customerMobile })) return reject(409, DUPLICATE_MESSAGE);
 
       const earning = computeReviewEarning({ rating, hasPhoto: Boolean(file), reviewText });
       let review;
@@ -157,7 +141,7 @@ router.post('/', requirePermission('review.entry'), (req, res) => {
           branch: branchOf(req),
           customerName,
           customerNameKey: key,
-          ...(customerMobile ? { customerMobile } : {}),
+          customerMobile,
           rating,
           reviewText,
           photo: file ? `/uploads/reviews/${file.filename}` : '',
@@ -172,7 +156,7 @@ router.post('/', requirePermission('review.entry'), (req, res) => {
         throw error;
       }
 
-      return res.status(201).json({ success: true, message: 'Review saved.', data: shape(review) });
+      return res.status(201).json({ success: true, message: 'Review sent.', data: shape(review) });
     } catch (error) {
       removeReviewPhotoFile(file);
       return fail(res, 500, error.message);

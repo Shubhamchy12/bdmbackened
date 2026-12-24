@@ -23,7 +23,9 @@ export const AVAILABLE_PERMISSIONS = {
     { id: "wallet.manage", name: "BDM Cash Wallet Management" },
   ],
   "Master Management": [
-    { id: "product.master", name: "Product Master" },    { id: "products.create", name: "Create Products" },
+    { id: "product.master", name: "Product Master" },
+    { id: "products.view", name: "View Products (read only)" },
+    { id: "products.create", name: "Create Products" },
     { id: "products.update", name: "Edit Products" },
     { id: "products.delete", name: "Delete Products" },
     { id: "category.setup", name: "Category Setup (Brand/Category/Subcategory)" },
@@ -368,7 +370,9 @@ export const ROLE_DEFAULT_PERMISSIONS = {
     'reports.hr',
   ],
   sales_executive: [
-    'dashboard.view', 'notification.inbox', 'complaint.management', 'product.master', 'dealer.master',
+    // products.view, not product.master: a Sales Executive can see products but not
+    // add, edit or delete them.
+    'dashboard.view', 'notification.inbox', 'complaint.management', 'products.view', 'dealer.master',
     // Master Data pages a Sales Executive sees: Product Master, Price List,
     // Shade & Batch Registry (stock.view), Employee Targets, Customer Master.
     'price.list', 'stock.view', 'customer.master', 'dealer.employee.targets.view',

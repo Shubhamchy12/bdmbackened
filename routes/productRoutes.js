@@ -24,6 +24,18 @@ import { parseImportFile, importProductRows, IMPORT_FIELDS } from '../services/p
 import { uploadProductImportFile } from '../middleware/upload.js';
 import { matchCatalogueImages } from '../services/catalogueImageService.js';
 import { resolvePricing } from '../services/pricingResolver.js';
+import {
+  getSalesExecutiveColumns,
+  saveSalesExecutiveColumns,
+  productFieldsToStrip,
+  stripProductFields,
+} from '../services/productColumnSettings.js';
+import {
+  PRODUCT_COLUMNS,
+  PRODUCT_COLUMN_KEYS,
+  LOCKED_PRODUCT_COLUMN_KEYS,
+  PRODUCT_COLUMN_ADMIN_ROLES,
+} from '../config/productColumns.js';
 import { resolveDealerBranch } from '../services/dealerAssignmentService.js';
 import {
   MAX_OPTION_LENGTH,
@@ -106,7 +118,9 @@ router.use(protect);
 // Reading the catalogue is allowed for anyone with the blanket grant or any single
 // write grant. Without this, an account given only `products.update` could not
 // reach the routes it is supposed to be able to use.
-router.use(requireAnyPermission('product.master', 'products.create', 'products.update', 'products.delete'));
+// `products.view` is the read-only grant (e.g. Sales Executive): it opens the catalogue
+// but every write route below still checks its own write permission.
+router.use(requireAnyPermission('product.master', 'products.view', 'products.create', 'products.update', 'products.delete'));
 
 // `product.master` is an alias for all three write permissions (see
 // config/permissions.js), so existing accounts holding only the blanket grant keep
@@ -116,6 +130,45 @@ const canUpdateProduct = requirePermission('products.update');
 const canDeleteProduct = requirePermission('products.delete');
 // Uploading an image happens both when adding a product and when editing one.
 const canUploadProductImage = requireAnyPermission('products.create', 'products.update');
+
+// GET /api/v1/products/sales-executive-columns — columns sales executives may see in Product Master
+router.get('/sales-executive-columns', async (req, res) => {
+  try {
+    const columns = await getSalesExecutiveColumns();
+    res.json({
+      success: true,
+      data: {
+        columns,
+        locked: LOCKED_PRODUCT_COLUMN_KEYS,
+        available: PRODUCT_COLUMNS.map(({ key, label, locked }) => ({ key, label, locked: !!locked })),
+      },
+      columns,
+    });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// PUT /api/v1/products/sales-executive-columns — owner / super_admin / admin only
+router.put('/sales-executive-columns', async (req, res) => {
+  try {
+    if (!PRODUCT_COLUMN_ADMIN_ROLES.includes(req.user?.role)) {
+      return res.status(403).json({ success: false, message: 'Only owner or admin can change sales executive columns.' });
+    }
+    const input = req.body?.columns;
+    if (!Array.isArray(input)) {
+      return res.status(422).json({ success: false, message: 'columns must be an array of column keys.' });
+    }
+    const unknown = input.filter((key) => !PRODUCT_COLUMN_KEYS.includes(key));
+    if (unknown.length) {
+      return res.status(422).json({ success: false, message: `Unknown column(s): ${unknown.join(', ')}` });
+    }
+    const columns = await saveSalesExecutiveColumns(input, req.user._id);
+    res.json({ success: true, message: 'Sales executive columns saved.', data: { columns }, columns });
+  } catch (error) {
+    res.status(500).json({ success: false, message: error.message });
+  }
+});
 
 // POST /api/v1/products/upload-images — upload product images
 router.post('/upload-images', canUploadProductImage, (req, res) => {
@@ -291,9 +344,12 @@ router.get('/', async (req, res) => {
       };
     }));
 
+    // Sales executives: drop fields of columns the owner switched off (see productColumns.js).
+    const hiddenFields = await productFieldsToStrip(req);
+
     res.json({
       success: true,
-      data: withStock,
+      data: hiddenFields.length ? withStock.map((row) => stripProductFields(row, hiddenFields)) : withStock,
       selectedDealer: selectedDealer ? {
         _id: selectedDealer._id,
         businessName: selectedDealer.businessName,
@@ -626,9 +682,11 @@ router.get('/:id', async (req, res) => {
 
     const savings = mrpSaving(product.mrp, dealerRate);
 
+    const hiddenFields = await productFieldsToStrip(req);
+
     res.json({
       success: true,
-      data: {
+      data: stripProductFields({
         ...product,
         attributeSpecs,
         stockAvailable: Number(stock?.availableQty || 0),
@@ -645,7 +703,7 @@ router.get('/:id', async (req, res) => {
           businessName: selectedDealer.businessName,
           dealerCode: selectedDealer.dealerCode,
         } : null,
-      },
+      }, hiddenFields),
     });
   } catch (error) {
     res.status(500).json({ success: false, message: error.message });
