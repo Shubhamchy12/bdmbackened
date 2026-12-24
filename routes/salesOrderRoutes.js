@@ -340,10 +340,25 @@ router.get('/stats', requirePermission('sales.order.dashboard'), async (req, res
       branch: branchIds.length === 1 ? branchIds[0] : { $in: branchIds },
       ...salesOrderActorScope(req),
     };
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
-    const tomorrow = new Date(today);
-    tomorrow.setDate(tomorrow.getDate() + 1);
+    // Calendar boundaries in IST, so "today" and "this month" match the business day
+    // even though the server clock runs on UTC.
+    const IST_OFFSET_MS = 330 * 60 * 1000;
+    const DAY_MS = 24 * 60 * 60 * 1000;
+    const istNow = new Date(Date.now() + IST_OFFSET_MS);
+    const istBoundary = (year, month, day) => new Date(Date.UTC(year, month, day) - IST_OFFSET_MS);
+    const [y, m, d] = [istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate()];
+    const today = istBoundary(y, m, d);
+    const tomorrow = new Date(today.getTime() + DAY_MS);
+    const weekStart = new Date(today.getTime() - 6 * DAY_MS);
+    const monthStart = istBoundary(y, m, 1);
+    const previousMonthStart = istBoundary(y, m - 1, 1);
+    // Orders that count as sales: confirmed onwards, not draft / cancelled / expired.
+    const LIVE = ['confirmed', 'approved', 'processing', 'partial_dispatch', 'dispatched', 'delivered'];
+    const live = { ...scope, status: { $in: LIVE } };
+    const sumIn = (from, to) => SalesOrder.aggregate([
+      { $match: { ...live, orderDate: { $gte: from, $lt: to } } },
+      { $group: { _id: null, total: { $sum: '$grandTotal' }, count: { $sum: 1 } } },
+    ]);
     const statusCountsPromise = SalesOrder.aggregate([
       { $match: scope },
       { $group: { _id: '$status', count: { $sum: 1 } } },
@@ -358,12 +373,52 @@ router.get('/stats', requirePermission('sales.order.dashboard'), async (req, res
       },
       { $group: { _id: null, total: { $sum: '$grandTotal' }, count: { $sum: 1 } } },
     ]);
-    const [total, statusRows, todayOrders] = await Promise.all([
+    const [total, statusRows, todayOrders, monthRows, previousMonthRows, trendRows, topDealerRows, dueRows] = await Promise.all([
       SalesOrder.countDocuments(scope),
       statusCountsPromise,
       todayOrdersPromise,
+      sumIn(monthStart, tomorrow),
+      sumIn(previousMonthStart, monthStart),
+      SalesOrder.aggregate([
+        { $match: { ...live, orderDate: { $gte: weekStart, $lt: tomorrow } } },
+        { $group: {
+          _id: { $dateToString: { format: '%Y-%m-%d', date: '$orderDate', timezone: 'Asia/Kolkata' } },
+          total: { $sum: '$grandTotal' },
+          count: { $sum: 1 },
+        } },
+      ]),
+      SalesOrder.aggregate([
+        { $match: { ...live, orderDate: { $gte: monthStart, $lt: tomorrow } } },
+        { $group: {
+          _id: { $ifNull: ['$dealer', '$customerName'] },
+          name: { $first: { $ifNull: ['$dealerName', '$customerName'] } },
+          total: { $sum: '$grandTotal' },
+          count: { $sum: 1 },
+        } },
+        { $sort: { total: -1 } },
+        { $limit: 5 },
+      ]),
+      SalesOrder.aggregate([
+        { $match: { ...live, paymentStatus: { $in: ['pending', 'partial', 'overdue'] } } },
+        { $group: {
+          _id: null,
+          due: { $sum: { $ifNull: ['$balanceAmount', 0] } },
+          count: { $sum: 1 },
+          overdue: { $sum: { $cond: [{ $eq: ['$paymentStatus', 'overdue'] }, { $ifNull: ['$balanceAmount', 0] }, 0] } },
+        } },
+      ]),
     ]);
     const counts = Object.fromEntries(statusRows.map(row => [row._id, row.count]));
+    const monthSales = monthRows[0]?.total || 0;
+    const monthCount = monthRows[0]?.count || 0;
+    const previousMonthSales = previousMonthRows[0]?.total || 0;
+    // Every one of the last 7 days, including days with no sales.
+    const trendByDay = Object.fromEntries(trendRows.map(row => [row._id, row]));
+    const weekTrend = Array.from({ length: 7 }, (_, index) => {
+      const day = new Date(weekStart.getTime() + index * DAY_MS + IST_OFFSET_MS);
+      const key = day.toISOString().slice(0, 10);
+      return { date: key, total: trendByDay[key]?.total || 0, count: trendByDay[key]?.count || 0 };
+    });
     return res.json({
       success: true,
       data: {
@@ -379,6 +434,18 @@ router.get('/stats', requirePermission('sales.order.dashboard'), async (req, res
         expired: counts.expired || 0,
         todaySales: todayOrders[0]?.total || 0,
         todayCount: todayOrders[0]?.count || 0,
+        monthSales,
+        monthCount,
+        previousMonthSales,
+        monthGrowth: previousMonthSales > 0
+          ? Math.round(((monthSales - previousMonthSales) / previousMonthSales) * 1000) / 10
+          : null,
+        averageOrderValue: monthCount ? Math.round(monthSales / monthCount) : 0,
+        paymentDue: dueRows[0]?.due || 0,
+        paymentDueCount: dueRows[0]?.count || 0,
+        paymentOverdue: dueRows[0]?.overdue || 0,
+        weekTrend,
+        topDealers: topDealerRows.map(row => ({ name: row.name || 'Walk-in customer', total: row.total, count: row.count })),
       },
     });
   } catch (error) {

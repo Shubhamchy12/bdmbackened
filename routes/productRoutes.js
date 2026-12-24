@@ -981,7 +981,8 @@ router.post('/import/parse', canCreateProduct, (req, res) => {
       return res.json({
         success: true,
         message: `${parsed.rows.length} row(s) read from ${file.originalname}.`,
-        data: { ...parsed, fields: IMPORT_FIELDS, fileName: file.originalname },
+        // New columns from the file are offered after the known fields.
+      data: { ...parsed, fields: [...IMPORT_FIELDS, ...(parsed.extraFields || [])], fileName: file.originalname },
       });
     } catch (err) {
       if (!err.status) console.error('Product import parse error:', err);

@@ -86,7 +86,13 @@ const ALIASES = {
   sqft_per_box: ['coverage', 'sqftperbox', 'sqftbox'],
   weight_per_box: ['weightperbox', 'weight'],
   purchase_rate: ['purchaserate', 'purchaseprice', 'cost', 'landingcost'],
-  dealer_rate: ['dpbox', 'dp', 'dealerrate', 'dealerprice'],
+  // DP = dealer price. Headers are normalised first, so "D.P. (₹)" and "DP Price" arrive
+  // as "dp" and "dpprice".
+  dealer_rate: [
+    'dpbox', 'dp', 'dpprice', 'dprate', 'dpperbox', 'dpinr', 'dprs', 'netdp', 'dpnet',
+    'dealerrate', 'dealerprice', 'dealerpricebox', 'dealerpriceperbox', 'dealerrateperbox', 'dealernetprice',
+    'dpdealerprice', 'dpdealerrate', 'dealerpricedp', 'dealerratedp', 'dealerdp', 'dpdealer',
+  ],
   retail_rate: ['retailrate', 'retailprice', 'sellingprice', 'rate', 'price'],
   mrp: ['mrpbox', 'mrp'],
   gst: ['gst', 'gst%', 'gstpercent', 'gstrate', 'tax'],
@@ -103,10 +109,38 @@ const IGNORED = new Set(['location', 'dpsqft', 'mrpsqft', 'srno', 'sno', 'slno']
 const HEADER_LOOKUP = new Map();
 for (const [key, list] of Object.entries(ALIASES)) for (const a of list) if (!HEADER_LOOKUP.has(a)) HEADER_LOOKUP.set(a, key);
 
+// ── New columns ───────────────────────────────────────────────────────────────
+// A column the import does not know (Warranty, Finish Code, Godown Rack ...) is not dropped:
+// it becomes an "extra:<header>" field, shown in the preview under its own header and saved
+// on the product's `specifications`, keyed by that header.
+export const EXTRA_PREFIX = 'extra:';
+export const isExtraKey = (key) => String(key || '').startsWith(EXTRA_PREFIX);
+export const extraLabel = (key) => String(key || '').slice(EXTRA_PREFIX.length);
+export const extraKeyFor = (header) => {
+  // A header split over two lines arrives as "Warranty\n(Years)"; keep it on one line.
+  const text = String(header ?? '').replace(/\s+/g, ' ').trim()
+    // Mongo field names cannot start with "$" or contain "."; a spec name never needs them.
+    .replace(/\./g, '').replace(/^\$+/, '').trim()
+    .slice(0, 60);
+  const h = norm(text);
+  // Serial numbers and bare numbers / symbols are not columns.
+  if (!h || IGNORED.has(h) || /^\d+$/.test(h) || !/[a-z]{2}/i.test(text)) return '';
+  return `${EXTRA_PREFIX}${text}`;
+};
+
 export const headerToFieldKey = (header) => {
+  // A PDF table arrives with field keys as its header row; an extra key maps to itself.
+  if (isExtraKey(header)) return String(header);
   const h = norm(header);
   if (!h || IGNORED.has(h)) return '';
-  return HEADER_LOOKUP.get(h) || '';
+  const exact = HEADER_LOOKUP.get(h);
+  if (exact) return exact;
+  // Wordier price headers ("DP Dealer Price (Rs)", "Dealer Price Per Box", "MRP Rs/Box"):
+  // per-sqft prices stay ignored, since the box price is the one saved.
+  if (/sqft|sqm|persq/.test(h)) return '';
+  if (/^dp/.test(h) || /dealer(price|rate)/.test(h)) return 'dealer_rate';
+  if (/^mrp/.test(h)) return 'mrp';
+  return '';
 };
 
 // ── Cell / value helpers ──────────────────────────────────────────────────────
@@ -182,7 +216,7 @@ const PDF_LAYOUT_LABEL = { table: 'a price table', cards: 'one product card per 
 
 // PDFs have no sheet rows, so "_row" is the product's position in the PDF (1 = first product).
 const readPdf = async (filePath) => {
-  const { rows, layout, textSample } = await pdfToRows(filePath, { headerToFieldKey });
+  const { rows, layout, textSample } = await pdfToRows(filePath, { headerToFieldKey, extraKeyFor });
   const matrix = rows.map((cells, i) => ({ rowNumber: i, cells }));
   matrix.layout = layout;
   matrix.textSample = textSample || '';
@@ -291,10 +325,12 @@ export async function parseImportFile(filePath, ext, { fileName = '' } = {}) {
     throw Object.assign(new Error('Could not find the header row. The sheet needs a "Product Name" (or "Item Name") column next to other columns such as Code, Size, Brand or MRP.'), { status: 400 });
   }
 
+  const headerCells = matrix[headerAt].cells;
+  // Every header the import does not know becomes a new column instead of being dropped.
+  colKeys = colKeys.map((k, i) => k || extraKeyFor(headerCells[i]));
   // If a header appears twice (e.g. two "Description" columns), keep the first.
   const seen = new Set();
   colKeys = colKeys.map((k) => { if (!k || seen.has(k)) return ''; seen.add(k); return k; });
-  const headerCells = matrix[headerAt].cells;
   const ignoredHeaders = headerCells.filter((h, i) => String(h).trim() && !colKeys[i]).map((h) => String(h).trim());
 
   const rows = [];
@@ -326,7 +362,9 @@ export async function parseImportFile(filePath, ext, { fileName = '' } = {}) {
   const warning = ext === '.pdf'
     ? `Read as ${PDF_LAYOUT_LABEL[matrix.layout] || 'a PDF'}. PDFs carry no columns, so check names, sizes and prices in the preview before saving.`
     : '';
-  return { rows, matchedFields, ignoredHeaders, warning, company };
+  // New columns found in this file, listed after the known fields in the preview.
+  const extraFields = matchedFields.filter(isExtraKey).map((key) => ({ key, label: extraLabel(key), type: 'text', extra: true }));
+  return { rows, matchedFields, ignoredHeaders, warning, company, extraFields };
 }
 
 // ── Save ──────────────────────────────────────────────────────────────────────
@@ -420,9 +458,17 @@ export async function importProductRows(rows, { userId, defaultCategory, createB
     const rowNo = Number(raw._row) || i + 2;
     currentRef = typeof raw._ref === 'string' ? raw._ref.slice(0, 40) : undefined;
 
-    // 1. Keep only known keys, trimmed strings.
+    // 1. Keep only known keys, trimmed strings. New columns go to `specifications`.
     const r = {};
-    for (const [k, v] of Object.entries(raw)) if (FIELD_KEYS.has(k)) r[k] = v == null ? '' : String(v).trim();
+    const specs = {};
+    for (const [k, v] of Object.entries(raw)) {
+      if (FIELD_KEYS.has(k)) r[k] = v == null ? '' : String(v).trim();
+      else if (isExtraKey(k)) {
+        const label = extraKeyFor(extraLabel(k)) ? extraLabel(extraKeyFor(extraLabel(k))) : '';
+        const value = v == null ? '' : String(v).trim();
+        if (label && value) specs[label] = value.slice(0, 500);
+      }
+    }
 
     // 2. Name.
     if (!r.name) { pushError(rowNo, 'name', 'Product name is required.'); continue; }
@@ -432,7 +478,8 @@ export async function importProductRows(rows, { userId, defaultCategory, createB
     let numberError = false;
     for (const f of IMPORT_FIELDS) {
       if (f.type !== 'number' || !r[f.key]) continue;
-      const n = Number(String(r[f.key]).replace(/,/g, ''));
+      // Price cells often carry a currency mark: "Rs. 2,220", "₹ 1,950/-", "INR 980".
+      const n = Number(String(r[f.key]).replace(/^\s*(?:rs\.?|inr|₹)\s*/i, '').replace(/\/-\s*$/, '').replace(/[,\s]/g, ''));
       if (!Number.isFinite(n) || n < 0) { pushError(rowNo, f.key, `${f.label} "${r[f.key]}" is not a valid non-negative number.`); numberError = true; break; }
       nums[f.key] = n;
     }
@@ -512,6 +559,8 @@ export async function importProductRows(rows, { userId, defaultCategory, createB
       reorderLevel: nums.reorder_level ?? 0,
       status,
       createdBy: userId,
+      // Columns from the file the import has no field for, under their own header names.
+      ...(Object.keys(specs).length ? { specifications: specs } : {}),
     };
     Object.assign(productData, normalizeProductUomConfig(productData, productData.unit));
     // Imports never carry attribute values, so the result depends only on the category.

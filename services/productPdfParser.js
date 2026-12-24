@@ -141,6 +141,11 @@ const finishFromName = (name) => {
 const OVERLAP_ONLY = new Set(['godown']);
 
 // ── 2a. Table strategy ────────────────────────────────────────────────────────
+// Header text the import has no field for becomes an "extra:<header>" column (set per run
+// by pdfToRows). Extra columns only take cells printed under their own header.
+let extraKeyForHeader = () => '';
+const isExtra = (key) => String(key || '').startsWith('extra:');
+
 function tableStrategy(lines, mapHeader, boiler) {
   let cols = null;
   let pendingName = '';
@@ -154,7 +159,9 @@ function tableStrategy(lines, mapHeader, boiler) {
       // ("FB-02 BDM-1" as the code, "15 MM BDM" as the thickness). Short fragments such as
       // "(Rs)" next to a known header are not columns of their own.
       cols = l.cells.map((c, i) => ({ key: keys[i], x: c.x, end: c.end, text: c.text }))
-        .filter((c, i, all) => c.key || (/[a-z]{3}/i.test(c.text) && !all.some((o) => o.key && Math.abs(o.x - c.x) < 25)));
+        .filter((c, i, all) => c.key || (/[a-z]{3}/i.test(c.text) && !all.some((o) => o.key && Math.abs(o.x - c.x) < 25)))
+        // The unknown headers that remain are real columns: keep their values under their name.
+        .map((c) => (c.key ? c : { ...c, key: extraKeyForHeader(c.text) || undefined }));
       pendingName = '';
       continue;
     }
@@ -165,13 +172,14 @@ function tableStrategy(lines, mapHeader, boiler) {
       // An unknown column only keeps a cell printed under its own header; anything else goes
       // to the nearest known column as before (left-aligned names start beside "GODOWN").
       // GODOWN is read the same way: a narrow column the names start right beside.
-      const own = cols.find((k) => (!k.key || OVERLAP_ONLY.has(k.key)) && c.x < k.end && cellEnd > k.x);
+      const own = cols.find((k) => (!k.key || isExtra(k.key) || OVERLAP_ONLY.has(k.key)) && c.x < k.end && cellEnd > k.x);
       if (own) { if (own.key) obj[own.key] = obj[own.key] ? `${obj[own.key]} ${c.text}` : c.text; continue; }
-      const col = nearestColumn(cols.filter((k) => k.key && !OVERLAP_ONLY.has(k.key)), c.x, 160);
+      const col = nearestColumn(cols.filter((k) => k.key && !isExtra(k.key) && !OVERLAP_ONLY.has(k.key)), c.x, 160);
       if (!col) continue;
       obj[col.key] = obj[col.key] ? `${obj[col.key]} ${c.text}` : c.text;
     }
-    const others = Object.keys(obj).filter((k) => k !== 'name');
+    // A wrapped-name line is one with only the name; an extra column alone does not make a data line.
+    const others = Object.keys(obj).filter((k) => k !== 'name' && !isExtra(k));
     if (!others.length) {                       // name-only line: a wrapped name, wait for the data line
       if (obj.name) pendingName = pendingName ? `${pendingName} ${obj.name}` : obj.name;
       continue;
@@ -217,7 +225,14 @@ function codeTableStrategy(lines, mapHeader, boiler) {
     const keys = l.cells.map((c) => mapHeader(c.text));
     const isHeader = keys.includes('code') && keys.some((k) => PRICE_KEYS.includes(k)) && (keys.includes('description') || keys.includes('name'));
     if (isHeader) {
-      const cols = l.cells.map((c, i) => ({ key: keys[i], x: c.x, end: c.end })).filter((c) => c.key);
+      const known = l.cells.map((c, i) => ({ key: keys[i], x: c.x, end: c.end })).filter((c) => c.key);
+      // An unknown header becomes a new column when it is a real word and stands clear of the
+      // known headers. A fragment beside a known header ("Ref." before "Code") is not a column.
+      const extras = l.cells
+        .map((c, i) => ({ key: keys[i] ? '' : extraKeyForHeader(c.text), x: c.x, end: c.end, text: c.text }))
+        .filter((c) => c.key && /[a-z]{3}/i.test(c.text)
+          && !known.some((k) => Math.min(c.end, k.end) - Math.max(c.x, k.x) > -12));
+      const cols = [...known, ...extras.map(({ text, ...c }) => c)];
       if (current?.lastSection) lastSection = current.lastSection;
       const startSection = titleAbove.page === l.page ? titleAbove.text : lastSection;
       current = { page: l.page, headerY: l.y, cols, lines: [], startSection, lastSection: startSection };
@@ -551,7 +566,8 @@ const usefulCount = (rows) => rows.filter((r) => r.name && Object.keys(r).some((
  * @param {{ headerToFieldKey: (h: string) => string }} opts  header alias mapper from the import service
  * @returns {Promise<{ rows: string[][], layout: string }>}
  */
-export async function pdfToRows(filePath, { headerToFieldKey }) {
+export async function pdfToRows(filePath, { headerToFieldKey, extraKeyFor = () => '' }) {
+  extraKeyForHeader = extraKeyFor;
   const { pages, numPages } = await readPositionedText(filePath);
   const totalChars = pages.reduce((n, items) => n + items.reduce((m, it) => m + it.s.trim().length, 0), 0);
   if (totalChars < 20) {
