@@ -2,7 +2,7 @@ import { Router } from 'express';
 import mongoose from 'mongoose';
 import Dispatch from '../models/Dispatch.js';
 import SalesOrder from '../models/SalesOrder.js';
-import { protect, requirePermission } from '../middleware/auth.js';
+import { protect, requirePermission, requireAnyPermission } from '../middleware/auth.js';
 import { assertWarehousesInBranch, requireBranch } from '../utils/branchScope.js';
 import { generateBranchNumber } from '../utils/branchSequence.js';
 import { resolveVehicleForAssignment } from '../services/vehicleAssignmentService.js';
@@ -10,7 +10,13 @@ import { resolveVehicleForAssignment } from '../services/vehicleAssignmentServic
 const router = Router();
 router.use(protect);
 router.use(requireBranch);
-router.use(requirePermission('dispatch.management'));
+// Reads also accept dispatch.view (read-only warehouse access, e.g. Finance & Accounts);
+// every write still needs dispatch.management.
+router.use((req, res, next) => (
+  ['GET', 'HEAD'].includes(req.method)
+    ? requireAnyPermission('dispatch.management', 'dispatch.view')(req, res, next)
+    : requirePermission('dispatch.management')(req, res, next)
+));
 
 const DISPATCH_STATUSES = new Set(['planned', 'loaded', 'in_transit', 'partially_delivered', 'completed', 'cancelled']);
 

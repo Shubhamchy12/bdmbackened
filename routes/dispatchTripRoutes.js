@@ -5,7 +5,7 @@ import Delivery from '../models/Delivery.js';
 import SalesOrder from '../models/SalesOrder.js';
 import PickList from '../models/PickList.js';
 import { applyStockMovement, stockOperationKey } from '../services/stockMovementService.js';
-import { protect, requirePermission } from '../middleware/auth.js';
+import { protect, requirePermission, requireAnyPermission } from '../middleware/auth.js';
 import { requireBranch } from '../utils/branchScope.js';
 import { generateBranchNumber } from '../utils/branchSequence.js';
 import { QUANTITY_TOLERANCE, refreshSalesOrderLine, salesOrderIsFullyDispatched } from '../utils/salesOrderInventory.js';
@@ -15,7 +15,13 @@ import { resolveVehicleForAssignment, vehicleSnapshot } from '../services/vehicl
 const router = Router();
 router.use(protect);
 router.use(requireBranch);
-router.use(requirePermission('dispatch.management'));
+// Reads also accept dispatch.view (read-only warehouse access, e.g. Finance & Accounts);
+// every write still needs dispatch.management.
+router.use((req, res, next) => (
+  ['GET', 'HEAD'].includes(req.method)
+    ? requireAnyPermission('dispatch.management', 'dispatch.view')(req, res, next)
+    : requirePermission('dispatch.management')(req, res, next)
+));
 
 const terminalDeliveryStatuses = ['delivered', 'partially_delivered', 'failed'];
 

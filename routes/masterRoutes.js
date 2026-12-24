@@ -15,7 +15,7 @@ import ExpenseCategory from '../models/ExpenseCategory.js';
 import Vehicle from '../models/Vehicle.js';
 import User from '../models/User.js';
 import Expense from '../models/Expense.js';
-import { protect, requirePermission, userHasPermission } from '../middleware/auth.js';
+import { protect, requirePermission, requireAnyPermission, userHasPermission } from '../middleware/auth.js';
 import { requireBranch } from '../utils/branchScope.js';
 import {
   assignableExecutiveFilter,
@@ -801,7 +801,10 @@ router.use('/suppliers', supplierRouter);
 // VEHICLES
 // ═══════════════════════════════════════
 const vehicleRouter = Router();
-vehicleRouter.use(requirePermission('vehicle.master'));
+// `vehicle.view` is read-only (vehicle list). Every other vehicle route, including the
+// delivery-executive lookup used only by the add/edit form, needs `vehicle.master`.
+vehicleRouter.use(requireAnyPermission('vehicle.master', 'vehicle.view'));
+const canManageVehicles = requirePermission('vehicle.master');
 vehicleRouter.use(requireBranch);
 
 const populateVehicleExecutive = query => query.populate(
@@ -841,7 +844,7 @@ const sendVehicleError = (res, error) => {
 
 // Narrow User Management lookup for Vehicle Master. This avoids requiring the
 // broader users.manage permission merely to choose a Delivery Executive.
-vehicleRouter.get('/delivery-executives', async (req, res) => {
+vehicleRouter.get('/delivery-executives', canManageVehicles, async (req, res) => {
   try {
     const filter = {
       role: 'delivery_executive',
@@ -883,7 +886,7 @@ vehicleRouter.get('/', async (req, res) => {
   } catch (e) { sendVehicleError(res, e); }
 });
 
-vehicleRouter.post('/', async (req, res) => {
+vehicleRouter.post('/', canManageVehicles, async (req, res) => {
   try {
     const data = await normalizeVehicleExecutive(req.body);
     const vehicle = await Vehicle.create({ ...data, createdBy: req.user._id });
@@ -892,7 +895,7 @@ vehicleRouter.post('/', async (req, res) => {
   } catch (e) { sendVehicleError(res, e); }
 });
 
-vehicleRouter.put('/:id', async (req, res) => {
+vehicleRouter.put('/:id', canManageVehicles, async (req, res) => {
   try {
     const data = await normalizeVehicleExecutive(req.body);
     const vehicle = await populateVehicleExecutive(Vehicle.findByIdAndUpdate(req.params.id, data, { new: true, runValidators: true }));
@@ -901,7 +904,7 @@ vehicleRouter.put('/:id', async (req, res) => {
   } catch (e) { sendVehicleError(res, e); }
 });
 
-vehicleRouter.delete('/:id', async (req, res) => {
+vehicleRouter.delete('/:id', canManageVehicles, async (req, res) => {
   try {
     const { safeDelete } = await import('../middleware/safeDelete.js');
     const result = await safeDelete(Vehicle, req.params.id, { user: req.user, req, branch: req.branchScope, module: 'vehicle', titleField: 'vehicleNumber' });

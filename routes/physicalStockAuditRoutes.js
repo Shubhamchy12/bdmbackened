@@ -9,7 +9,7 @@ import {
 const router = Router();
 router.use(protect, requireBranch);
 const creator = requirePermission('stock.audit.create');
-const reader = requireAnyPermission('stock.view', 'stock.audit.create', 'stock.audit.count', 'stock.audit.submit', 'stock.audit.approve', 'stock.audit.reverse');
+const reader = requireAnyPermission('stock.view', 'stock.audit.view', 'stock.audit.create', 'stock.audit.count', 'stock.audit.submit', 'stock.audit.approve', 'stock.audit.reverse');
 const sendError = (res, error) => res.status(error.status || (error.code === 11000 ? 409 : ['CastError', 'ValidationError'].includes(error.name) ? 422 : 500)).json({ success: false, message: error.message, ...(error.details ? { details: error.details } : {}) });
 const idempotencyKey = req => {
   const key = String(req.get('Idempotency-Key') || '').trim();

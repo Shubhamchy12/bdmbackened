@@ -1,12 +1,16 @@
 import { Router } from 'express';
 import Customer from '../models/Customer.js';
-import { protect, requirePermission } from '../middleware/auth.js';
+import { protect, requirePermission, requireAnyPermission } from '../middleware/auth.js';
 
 const router = Router();
+
+// Reading customers also opens to the narrow `customer.view` grant (view-only roles
+// such as Finance & Accounts). Writes keep requiring `dealer.master`, unchanged.
+const canViewCustomers = requireAnyPermission('dealer.master', 'customer.master', 'customer.view');
 router.use(protect);
 
 // GET /api/v1/customers — list with search/filter
-router.get('/', requirePermission('dealer.master'), async (req, res) => {
+router.get('/', canViewCustomers, async (req, res) => {
   try {
     const { page = 1, limit = 20, search, customerType, status, source } = req.query;
     const p = Math.max(1, parseInt(page));
@@ -35,7 +39,7 @@ router.get('/', requirePermission('dealer.master'), async (req, res) => {
 });
 
 // GET /api/v1/customers/stats
-router.get('/stats', requirePermission('dealer.master'), async (req, res) => {
+router.get('/stats', canViewCustomers, async (req, res) => {
   try {
     const [total, retail, builder, architect, contractor] = await Promise.all([
       Customer.countDocuments(),
@@ -49,7 +53,7 @@ router.get('/stats', requirePermission('dealer.master'), async (req, res) => {
 });
 
 // GET /api/v1/customers/:id
-router.get('/:id', requirePermission('dealer.master'), async (req, res) => {
+router.get('/:id', canViewCustomers, async (req, res) => {
   try {
     const c = await Customer.findById(req.params.id).populate('assignedSalesExecutive', 'name').lean();
     if (!c) return res.status(404).json({ success: false, message: 'Customer not found.' });

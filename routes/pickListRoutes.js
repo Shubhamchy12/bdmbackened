@@ -9,7 +9,7 @@ import User from '../models/User.js';
 import Vehicle from '../models/Vehicle.js';
 import Delivery from '../models/Delivery.js';
 import { ROLE_DEFAULT_PERMISSIONS } from '../config/permissions.js';
-import { protect, requirePermission, requireAnyPermission } from '../middleware/auth.js';
+import { protect, requirePermission, requireAnyPermission, userHasPermission } from '../middleware/auth.js';
 import { GLOBAL_BRANCH_ROLES, requireBranch } from '../utils/branchScope.js';
 import { generateBranchNumber } from '../utils/branchSequence.js';
 import { QUANTITY_TOLERANCE, refreshSalesOrderLine, reserveSalesOrderInventory } from '../utils/salesOrderInventory.js';
@@ -54,9 +54,16 @@ const requireWorkflowManager = (req, res, next) => (
       })
 );
 
+// Read-only warehouse view (e.g. Finance & Accounts): sees every pick list in the branch
+// but holds none of the action permissions, so every write route below still refuses it.
+const PICK_VIEW_PERMISSIONS = ['picking.view', 'sorting.view', 'dispatch.view'];
+const hasPickViewPermission = (user) => PICK_VIEW_PERMISSIONS.some((permission) => userHasPermission(user, permission));
+const canViewAllPickLists = (user) => canViewUnassignedWorkflowOrders(user) || hasPickViewPermission(user);
+
 const requireAssignedPickList = async (req, res, next) => {
   try {
     if (canViewUnassignedWorkflowOrders(req.user)) return next();
+    if (req.method === 'GET' && hasPickViewPermission(req.user)) return next();
     if (!mongoose.isValidObjectId(req.params.id)) {
       const staticPaths = new Set([
         'stats',
@@ -76,8 +83,8 @@ const requireAssignedPickList = async (req, res, next) => {
   }
 };
 
-router.get(['/', '/stats'], requireAnyPermission('picking.management', 'sorting.management', 'dispatch.management'));
-router.get('/:id', requireAnyPermission('picking.management', 'sorting.management', 'dispatch.management'), requireAssignedPickList);
+router.get(['/', '/stats'], requireAnyPermission('picking.management', 'sorting.management', 'dispatch.management', ...PICK_VIEW_PERMISSIONS));
+router.get('/:id', requireAnyPermission('picking.management', 'sorting.management', 'dispatch.management', ...PICK_VIEW_PERMISSIONS), requireAssignedPickList);
 router.get('/generatable-orders', requireAnyPermission('sales.order.approve', 'picking.management'), requireWorkflowManager);
 router.get('/assignable-staff', requireAnyPermission('picking.management', 'sorting.management', 'dispatch.management'), requireWorkflowManager);
 router.get('/delivery-executives', requireAnyPermission('dispatch.management', 'dispatch.verify'));
@@ -101,7 +108,7 @@ router.get('/', async (req, res) => {
     const p = Math.max(1, parseInt(page));
     const l = Math.min(100, parseInt(limit) || 20);
     const filter = { branch: req.branchScope };
-    if (!canViewUnassignedWorkflowOrders(req.user)) filter.assignedTo = req.user._id;
+    if (!canViewAllPickLists(req.user)) filter.assignedTo = req.user._id;
     if (search) {
       const regex = new RegExp(search, 'i');
       filter.$or = [{ pickListNumber: regex }, { orderNumber: regex }, { dealerName: regex }];
@@ -127,7 +134,7 @@ router.get('/', async (req, res) => {
 router.get('/stats', async (req, res) => {
   try {
     const scope = { branch: req.branchScope };
-    if (!canViewUnassignedWorkflowOrders(req.user)) scope.assignedTo = req.user._id;
+    if (!canViewAllPickLists(req.user)) scope.assignedTo = req.user._id;
     const statuses = ['generated', 'assigned', 'in_progress', 'picked', 'verified', 'sorted', 'packed', 'ready_for_dispatch', 'loaded'];
     const [total, ...counts] = await Promise.all([
       PickList.countDocuments(scope),

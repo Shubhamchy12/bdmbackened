@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import mongoose from 'mongoose';
 import Payment from '../models/Payment.js';
-import CashHandover from '../models/CashHandover.js';
+import CashHandover, { PENDING_STATUSES } from '../models/CashHandover.js';
 import User from '../models/User.js';
 import { ROLE_DEFAULT_PERMISSIONS } from '../config/permissions.js';
 import { userHasPermission } from '../middleware/auth.js';
@@ -14,8 +14,8 @@ export const OTP_MAX_ATTEMPTS = 5;
 const toObjectId = (id) => new mongoose.Types.ObjectId(String(id));
 
 // ---------------------------------------------------------------------------
-// OTP helpers. The hash is what is verified; the cipher only lets the chosen
-// accountant read the code in the app.
+// OTP helpers. The hash is what is verified; the cipher only lets the Sales
+// Executive read the code in the app.
 // ---------------------------------------------------------------------------
 const otpKey = () => crypto.createHash('sha256')
   .update(`cash-handover-otp:${process.env.JWT_SECRET || 'otp'}`)
@@ -50,7 +50,7 @@ export const decryptOtp = (payload) => {
   }
 };
 
-/** New OTP material for a handover. `code` must only ever go to the accountant. */
+/** New OTP material for a handover. The code is shown only to the Sales Executive. */
 export const buildOtpFields = () => {
   const code = generateOtp();
   const otpSalt = crypto.randomBytes(16).toString('hex');
@@ -73,10 +73,71 @@ export const generateHandoverNumber = () => {
   return `CH-${stamp}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 };
 
-export const expireStaleHandovers = () => CashHandover.updateMany(
-  { status: 'pending_otp', otpExpiresAt: { $lte: new Date() } },
-  { $set: { status: 'expired' } }
-);
+/**
+ * - Legacy `pending_otp` records (old flow, no receipt coverage) become `expired`.
+ * - An `otp_sent` handover whose OTP lapsed returns to `pending_accountant`; the cash
+ *   stays reserved and the accountant can send a new OTP.
+ */
+export const expireStaleHandovers = async () => {
+  await CashHandover.updateMany({ status: 'pending_otp' }, { $set: { status: 'expired' } });
+  await CashHandover.updateMany(
+    { status: 'otp_sent', otpExpiresAt: { $lte: new Date() } },
+    { $set: { status: 'pending_accountant', otpCipher: '' }, $unset: { otpHash: '', otpSalt: '' } }
+  );
+};
+
+// ---------------------------------------------------------------------------
+// Receipt coverage (FIFO). A handover covers the SE's oldest un-handed-over cash
+// receipts first. Pure function so it can be tested without a database.
+//   payments        [{ _id, amount }] oldest first
+//   coveredByPayment Map(paymentId -> amount) already claimed by completed/pending handovers
+//   legacyHandedOver amount of completed handovers that have no coverage (old flow);
+//                    treated as consumed from the oldest receipts
+// Returns [{ payment, amount }] summing to `amount` (throws if not enough uncovered cash).
+// ---------------------------------------------------------------------------
+export const allocateFifoCoverage = (payments, coveredByPayment, legacyHandedOver, amount) => {
+  let legacyLeft = round2(legacyHandedOver || 0);
+  let needed = round2(amount);
+  const coverage = [];
+  for (const p of payments) {
+    let free = round2(Number(p.amount) - (coveredByPayment.get(String(p._id)) || 0));
+    if (free <= 0) continue;
+    if (legacyLeft > 0) {
+      const used = Math.min(free, legacyLeft);
+      legacyLeft = round2(legacyLeft - used);
+      free = round2(free - used);
+      if (free <= 0) continue;
+    }
+    if (needed <= 0) break;
+    const take = round2(Math.min(free, needed));
+    coverage.push({ payment: p._id, amount: take });
+    needed = round2(needed - take);
+  }
+  if (needed > 0.005) throw Object.assign(new Error('Not enough uncovered cash receipts for this amount.'), { status: 422 });
+  return coverage;
+};
+
+/** Load the SE's cash receipts and existing claims, then allocate `amount` FIFO. */
+export const computeCoverage = async (seId, amount, { session = null } = {}) => {
+  const id = toObjectId(seId);
+  const q = (query) => (session ? query.session(session) : query);
+  const payments = await q(Payment.find({ seReceipt: true, collectedBy: id, paymentMode: 'cash', status: 'confirmed' })
+    .select('_id amount').sort({ paymentDate: 1, _id: 1 }).lean());
+  const claims = await q(CashHandover.find({
+    salesExecutive: id,
+    status: { $in: ['completed', ...PENDING_STATUSES] },
+  }).select('amount status coverage').lean());
+  const covered = new Map();
+  let legacy = 0;
+  for (const h of claims) {
+    if (h.coverage?.length) {
+      for (const c of h.coverage) covered.set(String(c.payment), round2((covered.get(String(c.payment)) || 0) + c.amount));
+    } else if (h.status === 'completed') {
+      legacy = round2(legacy + h.amount);
+    }
+  }
+  return allocateFifoCoverage(payments, covered, legacy, amount);
+};
 
 // ---------------------------------------------------------------------------
 // Cash in hand
@@ -91,8 +152,7 @@ export const cashSummaryFor = async (seId, { session = null, excludeHandoverId =
   const withSession = (agg) => (session ? agg.session(session) : agg);
   const pendingMatch = {
     salesExecutive: id,
-    status: 'pending_otp',
-    otpExpiresAt: { $gt: new Date() },
+    status: { $in: PENDING_STATUSES },
     ...(excludeHandoverId ? { _id: { $ne: toObjectId(excludeHandoverId) } } : {}),
   };
   // Sequential: operations inside one transaction session must not run in parallel.
@@ -133,7 +193,7 @@ export const cashSummaryForAll = async () => {
       { $group: { _id: '$salesExecutive', total: { $sum: '$amount' } } },
     ]),
     CashHandover.aggregate([
-      { $match: { status: 'pending_otp', otpExpiresAt: { $gt: new Date() } } },
+      { $match: { status: { $in: PENDING_STATUSES } } },
       { $group: { _id: '$salesExecutive', total: { $sum: '$amount' } } },
     ]),
   ]);

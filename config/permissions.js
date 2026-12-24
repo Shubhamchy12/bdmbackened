@@ -36,6 +36,7 @@ export const AVAILABLE_PERMISSIONS = {
     { id: "dealer.employee.targets.view", name: "View Dealer Employee Targets" },
     { id: "dealer.employee.targets.manage", name: "Set / Override Dealer Employee Targets" },
     { id: "customer.master", name: "Customer Master" },
+    { id: "customer.view", name: "View Customer Master (read-only)" },
     { id: "dealer.type", name: "Dealer Type" },
     { id: "dealer.category", name: "Dealer Category" },
     { id: "supplier.master", name: "Supplier Master" },
@@ -44,6 +45,7 @@ export const AVAILABLE_PERMISSIONS = {
     { id: "company.master", name: "Company Master" },
     { id: "warehouse.master", name: "Warehouse Master" },
     { id: "vehicle.master", name: "Vehicle Master" },
+    { id: "vehicle.view", name: "View Vehicle Master (read-only)" },
     { id: "region.master", name: "Region Master" },
     { id: "route.master", name: "Route Master" },
     { id: "expense.category", name: "Expense Category" },
@@ -102,6 +104,7 @@ export const AVAILABLE_PERMISSIONS = {
     { id: "stock.adjustment.submit", name: "Submit Stock Adjustments" },
     { id: "stock.adjustment.approve", name: "Approve / Reject Stock Adjustments" },
     { id: "stock.adjustment.reverse", name: "Reverse Stock Adjustments" },
+    { id: "stock.audit.view", name: "View Physical Audits (read-only)" },
     { id: "stock.audit.create", name: "Create Physical Audits" },
     { id: "stock.audit.count", name: "Record Physical Counts" },
     { id: "stock.audit.submit", name: "Submit Physical Audits" },
@@ -117,6 +120,10 @@ export const AVAILABLE_PERMISSIONS = {
     { id: "sorting.management", name: "Sorting — verify, pack, mark ready for dispatch" },
     { id: "dispatch.management", name: "Loading — scan-verify items onto the vehicle" },
     { id: "dispatch.verify", name: "Loading — final dispatch verification" },
+    // Read-only counterparts for web users who must see warehouse data without acting on it.
+    { id: "picking.view", name: "Picking List — view only" },
+    { id: "sorting.view", name: "Sorting List — view only" },
+    { id: "dispatch.view", name: "Loading, Dispatch Planning, Delivery Assignment & History — view only" },
   ],
   "Finance & Accounts": [
     { id: "finance.management", name: "Finance Management" },
@@ -322,6 +329,8 @@ export const ROLE_DEFAULT_PERMISSIONS = {
   ],
   finance_manager: [
     'dashboard.view', 'notification.inbox', 'task.management', 'finance.management',
+    // Customer Reviews: take reviews (and earn for them) and see everyone's reviews.
+    'review.entry', 'review.view.all',
     'dealer.ledger', 'supplier.ledger', 'cheque.management', 'cheque.view', 'cheque.create',
     'cheque.deposit', 'cheque.clear', 'cheque.bounce', 'cheque.return',
     'reconciliation', 'expense.management', 'expense.approve',
@@ -329,7 +338,25 @@ export const ROLE_DEFAULT_PERMISSIONS = {
     'incentive.earnings.view', 'incentive.earnings.approve', 'incentive.earnings.pay',
     'reports.finance', 'reports.gst', 'reports.profit', 'reports.sales',
     'tally.sync', 'tally.reconciliation',
-    'asset.management',
+    // Pages added for the limited Finance & Accounts menu (see menuConfig ROLE_MODULES):
+    // Expenses & Wallets, Purchase (PR / quotations / PO) and GRN, Supplier Master,
+    // Shade & Batch Registry (stock.view), Customer 360 (lead.view, Lead Management stays
+    // hidden for this role in the menu), My Account.
+    'expense.category', 'wallet.manage', 'po.management', 'grn.entry', 'supplier.master',
+    'stock.view', 'lead.view', 'self.service',
+    // Inventory: Physical Audit is view-only. Warehouse & Delivery is view-only: the
+    // *.view ids and delivery.view / delivery.tracking read data but gate no action.
+    'stock.audit.view',
+    'picking.view', 'sorting.view', 'dispatch.view', 'delivery.view', 'delivery.tracking',
+    // Complaints & Returns: Complaint Dashboard and Return Requests.
+    'complaint.management',
+    // Reports & Analytics: Purchase Report and Inventory Report (Outstanding and
+    // Collection Report use reports.finance, already held).
+    'reports.purchase', 'reports.inventory',
+    // Product Master: add only. Deliberately NOT product.master (it aliases update + delete).
+    'products.create',
+    // Customer Master and Vehicle Master: read-only.
+    'customer.view', 'vehicle.view',
   ],
   hr_manager: [
     'dashboard.view', 'notification.inbox', 'task.management', 'hrms.management',

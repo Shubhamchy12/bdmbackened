@@ -28,8 +28,10 @@ router.patch('/:id/fail', requirePermission('delivery.fail'));
 const terminalStatuses = ['delivered', 'partially_delivered', 'failed'];
 // Staff who assign deliveries (owner, admin, warehouse manager, supervisor) see every delivery
 // in the branch. Everyone else, such as a delivery executive, sees only their own.
+// dispatch.view is the read-only warehouse grant (e.g. Finance & Accounts): all deliveries, no actions.
 const canSeeAllDeliveries = user => String(user?.role ?? '').toLowerCase() === 'supervisor'
-  || userHasPermission(user, 'delivery.assignment');
+  || userHasPermission(user, 'delivery.assignment')
+  || userHasPermission(user, 'dispatch.view');
 const deliveryScope = req => ({
   branch: req.branchScope,
   ...(!canSeeAllDeliveries(req.user) ? { deliveryExecutive: req.user._id } : {}),
