@@ -56,6 +56,19 @@ const paymentSchema = new mongoose.Schema(
     collectionLocation: { lat: Number, lng: Number },
     receiptImage: { type: String, default: '' },
 
+    // Sales Executive receipt entry (Voucher Entry). One receipt can hold several
+    // Payment lines (cash / bank); lines of one receipt share receiptGroup.
+    // Cash lines make up the SE's "cash in hand" until handed over to an accountant.
+    seReceipt: { type: Boolean, default: false },
+    receiptGroup: { type: String, default: '', index: true },
+    bankAccount: { type: mongoose.Schema.Types.ObjectId, ref: 'BankAccount' },
+    bankVerification: {
+      status: { type: String, enum: ['not_required', 'pending', 'verified'], default: 'not_required' },
+      verifiedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      verifiedAt: Date,
+      remarks: { type: String, default: '' },
+    },
+
     // Tally
     tallySyncStatus: { type: String, enum: ['not_synced', 'pending', 'synced', 'failed'], default: 'not_synced' },
     tallyVoucherNumber: String,
@@ -73,5 +86,7 @@ paymentSchema.index({ dealer: 1, paymentDate: -1 });
 paymentSchema.index({ supplier: 1, paymentDate: -1 });
 paymentSchema.index({ status: 1 });
 paymentSchema.index({ paymentMode: 1 });
+paymentSchema.index({ seReceipt: 1, collectedBy: 1, paymentMode: 1, status: 1 });
+paymentSchema.index({ seReceipt: 1, 'bankVerification.status': 1, paymentDate: -1 });
 
 export default mongoose.model('Payment', paymentSchema);

@@ -46,6 +46,9 @@ import reportRoutes from './routes/reportRoutes.js';
 import schemeRoutes from './routes/schemeRoutes.js';
 import systemRoutes from './routes/systemRoutes.js';
 import customerRoutes from './routes/customerRoutes.js';
+import customer360Routes from './routes/customer360Routes.js';
+import seReceiptRoutes from './routes/seReceiptRoutes.js';
+import cashHandoverRoutes from './routes/cashHandoverRoutes.js';
 import expenseRoutes from './routes/expenseRoutes.js';
 import sampleRoutes from './routes/sampleRoutes.js';
 import { autoLogMiddleware } from './middleware/activityLogger.js';
@@ -79,6 +82,8 @@ import salesExecutiveRoutes from './routes/salesExecutiveRoutes.js';
 import salesExecutiveFieldRoutes from './routes/salesExecutiveFieldRoutes.js';
 import dealerOrderRequestRoutes from './routes/dealerOrderRequestRoutes.js';
 import attendanceRoutes from './routes/attendanceRoutes.js';
+import selfServiceRoutes from './routes/selfServiceRoutes.js';
+import customerReviewRoutes from './routes/customerReviewRoutes.js';
 import performanceRoutes from './routes/performanceRoutes.js';
 import { startReservationExpiryScheduler } from './services/reservationExpiryScheduler.js';
 import { startQuotationHoldExpiryScheduler } from './services/quotationHoldExpiryScheduler.js';
@@ -208,6 +213,9 @@ app.use('/api/v1/reports', reportRoutes);
 app.use('/api/v1/schemes', schemeRoutes);
 app.use('/api/v1/system', systemRoutes);
 app.use('/api/v1/customers', customerRoutes);
+app.use('/api/v1/customer-360', customer360Routes);
+app.use('/api/v1/se-receipts', seReceiptRoutes);
+app.use('/api/v1/cash-handovers', cashHandoverRoutes);
 app.use('/api/v1/expenses', expenseRoutes);
 app.use('/api/v1/samples', sampleRoutes);
 app.use('/api/v1/daily-wages', dailyWageRoutes);
@@ -237,6 +245,8 @@ app.use('/api/v1/support-chat', supportChatRoutes); // admin view of the dealer<
 app.use('/api/v1/sales-executive', salesExecutiveRoutes);
 app.use('/api/v1/sales-executive', salesExecutiveFieldRoutes); // web field visits + admin SE management
 app.use('/api/v1/attendance', attendanceRoutes);
+app.use('/api/v1/me', selfServiceRoutes);
+app.use('/api/v1/customer-reviews', customerReviewRoutes);
 app.use('/api/v1/performance', performanceRoutes);
 
 // Static uploads (supplier financial evidence is never public)

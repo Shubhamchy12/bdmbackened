@@ -63,6 +63,8 @@ export const AVAILABLE_PERMISSIONS = {
     { id: "followup.management", name: "Follow-up Management" },
     { id: "quotation.management", name: "Quotation Management" },
     { id: "complaint.management", name: "Complaint Management" },
+    { id: "review.entry", name: "Take Customer Reviews" },
+    { id: "review.view.all", name: "View All Customer Reviews" },
   ],
   "Sales & Purchase": [
     { id: "sales.order.dashboard", name: "Sales Order Dashboard" },
@@ -118,6 +120,8 @@ export const AVAILABLE_PERMISSIONS = {
   ],
   "Finance & Accounts": [
     { id: "finance.management", name: "Finance Management" },
+    { id: "receipt.entry", name: "Customer Receipt Entry (Voucher Entry receipt flow only)" },
+    { id: "cash.handover", name: "Cash in Hand & Cash Handover to Accountant" },
     { id: "dealer.ledger", name: "Dealer Ledger" },
     { id: "supplier.ledger", name: "Supplier Ledger" },
     { id: "cheque.management", name: "Cheque Management (Legacy Aggregate)" },
@@ -144,6 +148,7 @@ export const AVAILABLE_PERMISSIONS = {
     { id: "hr.template.manage", name: "HR Document Template Management" },
     { id: "employee.exit", name: "Employee Exit & Full-and-Final Settlement" },
     { id: "performance.appraisal", name: "Employee Performance Appraisal" },
+    { id: "self.service", name: "My Account (own profile, attendance, salary)" },
   ],
   "Reports": [
     { id: "reports.sales", name: "Sales Reports" },
@@ -257,6 +262,7 @@ export const ROLE_DEFAULT_PERMISSIONS = {
     'incentive.earnings.view', 'incentive.earnings.record', 'incentive.earnings.approve', 'incentive.earnings.pay',
     'asset.management',
     'se.management',
+    'review.view.all',
   ],
   sub_admin: [
     'dashboard.view', 'notification.inbox', 'webmanagement.manage', 'document.management', 'task.management', 'complaint.management', 'product.master', 'category.setup',
@@ -336,14 +342,19 @@ export const ROLE_DEFAULT_PERMISSIONS = {
   ],
   sales_executive: [
     'dashboard.view', 'notification.inbox', 'complaint.management', 'product.master', 'dealer.master',
+    // Master Data pages a Sales Executive sees: Product Master, Price List,
+    // Shade & Batch Registry (stock.view), Employee Targets, Customer Master.
+    'price.list', 'stock.view', 'customer.master', 'dealer.employee.targets.view',
     'lead.app', 'lead.view', 'lead.create', 'lead.respond', 'lead.followup', 'followup.management',
-    'incentive.earnings.self',
+    'incentive.earnings.self', 'self.service', 'review.entry',
     'sales.order.create', 'sales.order.dashboard',
     'sales.order.dealer', 'sales.order.wholesaler', 'sales.order.retail', 'sales.order.distributor', 'sales.order.builder',
     'quotation.management',
     'quotation.dealer', 'quotation.wholesaler', 'quotation.retail', 'quotation.distributor', 'quotation.builder',
     'sales.executive.app', 'se.attendance.view', 'se.route.plan', 'se.dealer.insights',
     'se.collections.view', 'se.targets.view', 'dealer.order_request.create',
+    // Receipt entry (Voucher Entry receipt flow) and handing collected cash to an accountant.
+    'receipt.entry', 'cash.handover',
     // An SE creates requests for their dealers and should be able to act on them
     // too — approve, reject, and process into a quotation / sales order — instead
     // of waiting for the web team. Scoped to the SE's own requests server-side.
@@ -507,6 +518,9 @@ export const SENSITIVE_PERMISSIONS = {
   // People and pay
   'salary.management': 'Can see and change salary figures.',
   'employee.exit': 'Can terminate employees and settle final dues.',
+  'self.service': 'Can see only their own profile, attendance and approved salary slips.',
+  'review.entry': 'Can record customer reviews that count as earnings for the holder.',
+  'review.view.all': 'Can see every sales executive\'s customer reviews and review earnings.',
   'performance.appraisal': 'Can record performance ratings that affect increments.',
 
   // Deletion

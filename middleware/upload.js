@@ -240,6 +240,28 @@ export const uploadSEFieldImages = multer({
   limits: { fileSize: 8 * 1024 * 1024 }, // 8MB — a phone selfie or a receipt photo
 }).array('images', 5);
 
+// Customer review photos (Customer Review Earnings). Stored under uploads/reviews and
+// served by the same /uploads static handler. JPG, PNG and WEBP only, 5MB.
+const reviewPhotoDirectory = path.join(uploadRoot, 'reviews');
+fs.mkdirSync(reviewPhotoDirectory, { recursive: true });
+export const removeReviewPhotoFile = (file) => {
+  if (file?.path) fs.unlink(file.path, () => {});
+};
+
+const reviewPhotoFilter = (_req, file, cb) => {
+  const ext = path.extname(file.originalname).toLowerCase();
+  const okMime = ['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(file.mimetype);
+  const okExt = ['.jpg', '.jpeg', '.png', '.webp'].includes(ext);
+  if (okMime && okExt) cb(null, true);
+  else cb(new Error('Photo must be a JPG, PNG or WEBP image.'), false);
+};
+
+export const uploadCustomerReviewPhoto = multer({
+  storage: storageFor(reviewPhotoDirectory),
+  fileFilter: reviewPhotoFilter,
+  limits: { fileSize: 5 * 1024 * 1024, files: 1 },
+}).single('photo');
+
 // Generic upload middleware for temporary uploads (e.g., visual search)
 const tempUploadDirectory = path.join(uploadRoot, 'temp');
 fs.mkdirSync(tempUploadDirectory, { recursive: true });
