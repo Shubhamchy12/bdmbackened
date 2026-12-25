@@ -31,6 +31,9 @@ const branchSchema = new mongoose.Schema(
     state: { type: String, trim: true, default: '' },
     stateCode: { type: String, trim: true, default: '' },
     pinCode: { type: String, trim: true, default: '' },
+    // Where goods leave from. Quotation freight is the distance from here to the delivery location.
+    latitude: { type: Number, min: -90, max: 90, default: null },
+    longitude: { type: Number, min: -180, max: 180, default: null },
     phone: { type: String, trim: true, default: '' },
     email: { type: String, trim: true, lowercase: true, default: '' },
     // Google Review link for incentive tracking

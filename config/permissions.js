@@ -131,6 +131,8 @@ export const AVAILABLE_PERMISSIONS = {
     { id: "finance.management", name: "Finance Management" },
     { id: "receipt.entry", name: "Customer Receipt Entry (Voucher Entry receipt flow only)" },
     { id: "cash.handover", name: "Cash in Hand & Cash Handover to Accountant" },
+    { id: "product.enquiry.create", name: "Send Product Enquiry to Accounts (from a quotation)" },
+    { id: "product.enquiry.manage", name: "Product Enquiries — view, send on WhatsApp, close" },
     { id: "dealer.ledger", name: "Dealer Ledger" },
     { id: "supplier.ledger", name: "Supplier Ledger" },
     { id: "cheque.management", name: "Cheque Management (Legacy Aggregate)" },
@@ -359,6 +361,8 @@ export const ROLE_DEFAULT_PERMISSIONS = {
     'products.create',
     // Customer Master and Vehicle Master: read-only.
     'customer.view', 'vehicle.view',
+    // Product enquiries raised by sales executives.
+    'product.enquiry.manage',
   ],
   hr_manager: [
     'dashboard.view', 'notification.inbox', 'task.management', 'hrms.management',
@@ -385,7 +389,7 @@ export const ROLE_DEFAULT_PERMISSIONS = {
     'sales.executive.app', 'se.attendance.view', 'se.route.plan', 'se.dealer.insights',
     'se.collections.view', 'se.targets.view', 'dealer.order_request.create',
     // Receipt entry (Voucher Entry receipt flow) and handing collected cash to an accountant.
-    'receipt.entry', 'cash.handover',
+    'receipt.entry', 'cash.handover', 'product.enquiry.create',
     // An SE creates requests for their dealers and should be able to act on them
     // too — approve, reject, and process into a quotation / sales order — instead
     // of waiting for the web team. Scoped to the SE's own requests server-side.
@@ -540,6 +544,8 @@ export const SENSITIVE_PERMISSIONS = {
 
   // Money and pricing
   'finance.management': 'Full access to ledgers, payments and financial records.',
+  'product.enquiry.create': 'Can send a product enquiry to the accounts team while building a quotation.',
+  'product.enquiry.manage': 'Can see product enquiries from sales executives, send them on WhatsApp and close them.',
   'dealer.discounts': 'Can set dealer-specific prices and discounts.',
   'credit.note': 'Can issue credit notes, which reduce what a dealer owes.',
   'debit.note': 'Can issue debit notes.',

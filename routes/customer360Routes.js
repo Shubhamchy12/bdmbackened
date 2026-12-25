@@ -3,6 +3,7 @@ import mongoose from 'mongoose';
 import Dealer from '../models/Dealer.js';
 import Customer from '../models/Customer.js';
 import SalesOrder from '../models/SalesOrder.js';
+import Invoice from '../models/Invoice.js';
 import Payment from '../models/Payment.js';
 import Complaint from '../models/Complaint.js';
 import '../models/User.js';
@@ -28,7 +29,113 @@ const customerMobileFilter = (mobile) => {
   return { $or: [{ contactNumber: { $in: variants } }, { whatsappNumber: { $in: variants } }] };
 };
 
+// Invoices: billing documents only (not proforma / delivery challan / credit or debit notes),
+// sales side (gstType output), and not draft or cancelled.
+const INVOICE_TYPES = ['tax_invoice', 'retail_invoice'];
+const EXCLUDED_INVOICE_STATUSES = ['draft', 'cancelled'];
+const INVOICE_LIMIT = 50;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+const invoiceBase = (partyFilter) => ({
+  ...partyFilter,
+  gstType: 'output',
+  invoiceType: { $in: INVOICE_TYPES },
+  status: { $nin: EXCLUDED_INVOICE_STATUSES },
+});
+
+const buildInvoiceData = async (partyFilter) => {
+  const match = invoiceBase(partyFilter);
+  const now = new Date();
+  const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const dueExpr = { $max: [{ $ifNull: ['$balanceAmount', 0] }, 0] };
+  const overdueCond = { $and: [{ $gt: [dueExpr, 0] }, { $ne: [{ $type: '$dueDate' }, 'missing'] }, { $lt: ['$dueDate', startOfToday] }] };
+
+  const [list, summaryAgg, billedAgg] = await Promise.all([
+    Invoice.find(match).sort({ invoiceDate: -1 }).limit(INVOICE_LIMIT)
+      .select('invoiceNumber invoiceDate dueDate orderNumber salesOrder grandTotal paidAmount balanceAmount paymentStatus status items.productName items.productCode items.quantity items.unit items.rate items.totalAmount')
+      .lean(),
+    Invoice.aggregate([
+      { $match: match },
+      {
+        $group: {
+          _id: null,
+          count: { $sum: 1 },
+          totalInvoiced: { $sum: '$grandTotal' },
+          totalPaid: { $sum: '$paidAmount' },
+          totalDue: { $sum: dueExpr },
+          overdueAmount: { $sum: { $cond: [overdueCond, dueExpr, 0] } },
+          overdueCount: { $sum: { $cond: [overdueCond, 1, 0] } },
+          oldestDueDate: { $min: { $cond: [{ $gt: [dueExpr, 0] }, '$dueDate', null] } },
+        },
+      },
+    ]),
+    Invoice.aggregate([
+      { $match: match },
+      { $unwind: '$items' },
+      { $group: { _id: { product: '$items.product', unit: '$items.unit' }, billedQuantity: { $sum: '$items.quantity' } } },
+    ]),
+  ]);
+
+  const invoices = list.map((i) => {
+    const balance = Math.max(i.balanceAmount || 0, 0);
+    const daysOverdue = balance > 0 && i.dueDate && new Date(i.dueDate) < startOfToday
+      ? Math.max(1, Math.floor((startOfToday - new Date(i.dueDate)) / DAY_MS))
+      : 0;
+    return {
+      _id: i._id,
+      invoiceNumber: i.invoiceNumber,
+      invoiceDate: i.invoiceDate,
+      dueDate: i.dueDate || null,
+      orderNumber: i.orderNumber || '',
+      grandTotal: i.grandTotal || 0,
+      paidAmount: i.paidAmount || 0,
+      balanceAmount: balance,
+      paymentStatus: i.paymentStatus,
+      status: i.status,
+      overdue: daysOverdue > 0,
+      daysOverdue,
+      items: (i.items || []).map((it) => ({
+        productName: it.productName, productCode: it.productCode, quantity: it.quantity,
+        unit: it.unit, rate: it.rate, totalAmount: it.totalAmount,
+      })),
+    };
+  });
+
+  const s = summaryAgg[0] || {};
+  const invoiceSummary = {
+    count: s.count || 0,
+    totalInvoiced: s.totalInvoiced || 0,
+    totalPaid: s.totalPaid || 0,
+    totalDue: s.totalDue || 0,
+    overdueAmount: s.overdueAmount || 0,
+    overdueCount: s.overdueCount || 0,
+    oldestDueDate: s.oldestDueDate || null,
+    excludedStatuses: EXCLUDED_INVOICE_STATUSES,
+    invoiceTypes: INVOICE_TYPES,
+  };
+
+  const billed = new Map(billedAgg.map((b) => [`${b._id.product}|${b._id.unit}`, b.billedQuantity]));
+  return { invoices, invoiceSummary, billed };
+};
+
+// Attach billed quantity (from non-cancelled invoices) to each purchased item and,
+// when invoices exist, use the invoice amount due as the balance.
+const applyInvoiceData = (details, { invoices, invoiceSummary, billed }) => {
+  details.invoices = invoices;
+  details.invoiceSummary = invoiceSummary;
+  details.itemsPurchased = details.itemsPurchased.map((i) => ({
+    ...i, billedQuantity: billed.get(`${i.product}|${i.unit}`) || 0,
+  }));
+  if (invoiceSummary.count > 0) details.orderSummary.balance = invoiceSummary.totalDue;
+  return details;
+};
+
 const buildDealerDetails = async (dealer) => {
+  const details = await buildDealerDetailsBase(dealer);
+  return applyInvoiceData(details, await buildInvoiceData({ dealer: dealer._id }));
+};
+
+const buildDealerDetailsBase = async (dealer) => {
   const dealerId = dealer._id;
   const orderBase = { dealer: dealerId };
   const placed = { ...orderBase, status: { $nin: EXCLUDED_ORDER_STATUSES } };
@@ -129,7 +236,16 @@ const buildDealerDetails = async (dealer) => {
 // Customer master records are linked to orders only through the phone number
 // stored on the order (SalesOrder.customerPhone); there is no customer reference,
 // and payments/complaints are recorded against dealers only.
+// Invoices have no customer reference either; they are matched on Invoice.buyerPhone
+// (non-dealer buyers only, so a dealer's invoices never leak in).
 const buildCustomerDetails = async (customer, mobile) => {
+  const details = await buildCustomerDetailsBase(customer, mobile);
+  return applyInvoiceData(details, await buildInvoiceData({
+    buyerPhone: { $in: mobileVariants(mobile) }, dealer: null,
+  }));
+};
+
+const buildCustomerDetailsBase = async (customer, mobile) => {
   const orderBase = { customerPhone: { $in: mobileVariants(mobile) } };
   const placed = { ...orderBase, status: { $nin: EXCLUDED_ORDER_STATUSES } };
   const pending = { ...orderBase, status: { $in: PENDING_ORDER_STATUSES } };

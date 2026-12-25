@@ -138,6 +138,14 @@ const quotationSchema = new mongoose.Schema(
     customerAddress: String,
     // Pincode the goods are delivered to. Used to look up the freight rate.
     deliveryPincode: { type: String, trim: true, default: '' },
+    // Delivery point pasted from Google Maps, and the distance the freight was worked out from.
+    deliveryLocation: {
+      text: { type: String, trim: true, maxlength: 500 },
+      lat: { type: Number, min: -90, max: 90 },
+      lng: { type: Number, min: -180, max: 180 },
+    },
+    deliveryDistanceKm: { type: Number, min: 0 },
+    freightMethod: { type: String, enum: ['road', 'straight_line_estimate'] },
     customerEmail: String,
     // The CRM lead this quotation was made for (set only at creation).
     lead: { type: mongoose.Schema.Types.ObjectId, ref: 'Lead' },

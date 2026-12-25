@@ -40,9 +40,11 @@ import {
   withQuotationReadiness,
 } from '../services/quotationStockService.js';
 import { generateBranchNumber } from '../utils/branchSequence.js';
-import { effectiveValidUntil, parseValidityDate, quotationValidity, withQuotationValidity } from '../utils/quotationValidity.js';
+import { defaultQuotationValidUntil, effectiveValidUntil, parseValidityDate, quotationValidity, withQuotationValidity } from '../utils/quotationValidity.js';
 import { resolveStockUom } from '../services/stockUomService.js';
 import { estimateFreight } from '../services/freightService.js';
+import { getFreightSettings, loadWeightForItems, saveFreightSettings } from '../services/freightSettings.js';
+import { estimateFreightFromLocation, isMapsLink, parseLocation, resolveShortLink } from '../utils/freightLocation.js';
 
 const router = Router();
 router.use(protect);
@@ -114,7 +116,25 @@ async function markLeadProposalSent(quotation, req) {
 }
 const EMAIL_PATTERN = /^[^\s@<>,;"]+@[^\s@<>,;"]+\.[a-z]{2,}$/i;
 function editableBody(body = {}) {
-  return Object.fromEntries(Object.entries(body).filter(([key]) => !SERVER_MANAGED_FIELDS.has(key)));
+  const data = Object.fromEntries(Object.entries(body).filter(([key]) => !SERVER_MANAGED_FIELDS.has(key)));
+  // Delivery point and distance are informational: keep only well-formed values.
+  const loc = data.deliveryLocation && typeof data.deliveryLocation === 'object' ? data.deliveryLocation : null;
+  const lat = Number(loc?.lat);
+  const lng = Number(loc?.lng);
+  if (loc && Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) <= 90 && Math.abs(lng) <= 180) {
+    data.deliveryLocation = { text: String(loc.text ?? '').slice(0, 500), lat, lng };
+  } else delete data.deliveryLocation;
+  const km = Number(data.deliveryDistanceKm);
+  if (data.deliveryDistanceKm === null || data.deliveryDistanceKm === '' || !Number.isFinite(km) || km < 0) delete data.deliveryDistanceKm;
+  else data.deliveryDistanceKm = km;
+  if (!['road', 'straight_line_estimate'].includes(data.freightMethod)) delete data.freightMethod;
+  return data;
+}
+// A sales executive with no maximum set has no discount approved: 0 instead of "no limit".
+// Other roles keep the existing rule (no maximum set = no cap).
+function quotationDiscountLimit(user) {
+  const limit = staffDiscountLimitFor(user);
+  return limit === null && user?.role === 'sales_executive' ? 0 : limit;
 }
 function normalizeQuotationValidity(data) {
   const quotationDate = new Date(data.quotationDate || new Date());
@@ -636,7 +656,7 @@ router.post('/price-preview', requireAnyPermission('sales.order.create', 'quotat
     if (!dealer && !data.customerName) throw routeError(422, 'customerName is required for walk-in quotations.');
     await assertWarehousesInBranch((data.items || []).map(item => item.warehouse), req.branchId);
     const { fields } = await priceQuotation(data, dealer, req.branchId, null, [], {
-      maxStaffDiscountPercent: staffDiscountLimitFor(req.user),
+      maxStaffDiscountPercent: quotationDiscountLimit(req.user),
     });
     fields.items = await applyQuotationUomSnapshots(fields.items, { at: data.quotationDate || new Date() });
     return res.json({ success: true, data: fields });
@@ -653,6 +673,59 @@ router.get('/freight-estimate', requireAnyPermission('sales.order.create', 'quot
   } catch (error) {
     console.error('[quotation] freight estimate failed:', error.message);
     res.status(500).json({ success: false, message: 'Could not calculate freight.' });
+  }
+});
+
+// GET /api/v1/quotations/freight-config: the per-km rate settings behind location freight.
+router.get('/freight-config', requireAnyPermission('sales.order.create', 'quotation.management'), async (req, res) => {
+  try {
+    res.json({ success: true, data: await getFreightSettings() });
+  } catch (error) {
+    console.error('[quotation] freight config failed:', error.message);
+    res.status(500).json({ success: false, message: 'Could not load freight rates.' });
+  }
+});
+
+// PUT /api/v1/quotations/freight-config { slabs, roadFactor }: owner, super admin and admin only.
+router.put('/freight-config', requireAnyPermission('sales.order.create', 'quotation.management'), async (req, res) => {
+  try {
+    if (!['owner', 'super_admin', 'admin'].includes(req.user?.role)) {
+      return res.status(403).json({ success: false, message: 'Only an owner or admin can change freight rates.' });
+    }
+    const saved = await saveFreightSettings(req.body, req.user._id);
+    if (!saved.ok) return res.status(422).json({ success: false, message: saved.message });
+    return res.json({ success: true, data: saved.value });
+  } catch (error) {
+    console.error('[quotation] freight config save failed:', error.message);
+    return res.status(500).json({ success: false, message: 'Could not save freight rates.' });
+  }
+});
+
+// POST /api/v1/quotations/freight-estimate { location }
+// Freight from the active branch to a pasted Google Maps link or "LAT, LNG". Answers 200 with
+// ok:false and a message when the point or the branch location is missing, so the form can
+// show it without blocking the quotation.
+router.post('/freight-estimate', requireAnyPermission('sales.order.create', 'quotation.management'), async (req, res) => {
+  try {
+    const raw = String(req.body?.location ?? '').trim().slice(0, 1000);
+    if (!raw) return res.json({ success: true, data: { ok: false, code: 'location_missing', message: 'Paste a Google Maps link or coordinates.' } });
+    let point = parseLocation(raw);
+    if (!point && isMapsLink(raw)) point = await resolveShortLink(raw);
+    if (!point) {
+      return res.json({ success: true, data: { ok: false, code: 'location_unreadable', message: 'Open the link and copy the full URL or the coordinates.' } });
+    }
+    const branch = await Branch.findById(req.branchId).select('name latitude longitude').lean();
+    const origin = { lat: Number(branch?.latitude), lng: Number(branch?.longitude) };
+    if (!branch || branch.latitude == null || branch.longitude == null || !Number.isFinite(origin.lat) || !Number.isFinite(origin.lng)) {
+      return res.json({ success: true, data: { ok: false, code: 'branch_location_missing', ...point, message: 'Set the branch location in Branch Master.' } });
+    }
+    const config = await getFreightSettings();
+    const { weightKg, missingWeightProducts } = await loadWeightForItems(Product, req.body?.items);
+    const estimate = estimateFreightFromLocation(origin, point, weightKg, config);
+    return res.json({ success: true, data: { ok: true, ...point, ...estimate, missingWeightProducts, branchName: branch.name || '' } });
+  } catch (error) {
+    console.error('[quotation] location freight failed:', error.message);
+    return res.status(500).json({ success: false, message: 'Could not calculate freight.' });
   }
 });
 
@@ -675,7 +748,7 @@ router.get('/:id', requirePermission('quotation.management'), async (req, res) =
       .populate('approvalReasons.product', 'productCode itemName')
       .populate({
         path: 'items.product',
-        select: 'productCode itemName tileSize finish colour unit piecesPerBox sqftPerBox images brand category subcategory',
+        select: 'productCode itemName tileSize finish colour unit piecesPerBox sqftPerBox mrp images brand category subcategory',
         populate: [
           { path: 'brand', select: 'name' },
           { path: 'category', select: 'name' },
@@ -707,6 +780,10 @@ router.post('/', requirePermission('quotation.management'), async (req, res) => 
       const sourceRequestId = req.body?.sourceDealerOrderRequest || req.body?.dealerOrderRequestId;
       const data = normalizeQuotationValidity(editableBody(req.body));
       if (data.customerType === 'walk_in') data.customerType = 'retail';
+      // A client-sent validUntil is kept (normalizeQuotationValidity already rejects one before the
+      // quotation date). Without one, the default below applies.
+      const clientSentValidity = req.body?.validUntil !== undefined && req.body?.validUntil !== null && req.body?.validUntil !== '';
+      let leadAssignedAt = null;
 
       let sourceRequest = null;
       if (sourceRequestId) {
@@ -745,12 +822,20 @@ router.post('/', requirePermission('quotation.management'), async (req, res) => 
       // Quotation made from a CRM lead. A sales executive may only use a lead assigned to them.
       if (req.body?.lead) {
         if (!mongoose.isValidObjectId(req.body.lead)) throw routeError(422, 'lead must be valid.');
-        const lead = await Lead.findOne({ _id: req.body.lead, branch: req.branchScope }).select('_id assignedTo').session(session);
+        const lead = await Lead.findOne({ _id: req.body.lead, branch: req.branchScope }).select('_id assignedTo assignedAt assignmentHistory.assignedAt assignmentHistory.assignedTo').session(session);
         if (!lead) throw routeError(404, 'Lead not found.');
+        // When the lead was given to the current executive: the lead's assignedAt, else the latest
+        // assignment history entry for that executive.
+        leadAssignedAt = lead.assignedAt
+          || [...(lead.assignmentHistory || [])].reverse().find((entry) => entry?.assignedAt && String(entry.assignedTo || '') === String(lead.assignedTo || ''))?.assignedAt
+          || null;
         if (req.user.role === 'sales_executive' && String(lead.assignedTo || '') !== String(req.user._id)) {
           throw routeError(403, 'This lead is not assigned to you.');
         }
         data.lead = lead._id;
+      }
+      if (!clientSentValidity && !sourceRequestId) {
+        data.validUntil = defaultQuotationValidUntil({ assignedAt: leadAssignedAt, quotationDate: data.quotationDate });
       }
 
       // Customer-type scoping. The type is derived from the dealer where possible
@@ -764,7 +849,7 @@ router.post('/', requirePermission('quotation.management'), async (req, res) => 
 
       await assertWarehousesInBranch((data.items || []).map(item => item.warehouse), req.branchId, { session });
       const { fields } = await priceQuotation(data, dealer, req.branchId, session, [], {
-        maxStaffDiscountPercent: staffDiscountLimitFor(req.user),
+        maxStaffDiscountPercent: quotationDiscountLimit(req.user),
       });
       const stockSnapshotAt = new Date();
       fields.items = await applyQuotationUomSnapshots(fields.items, { session, at: data.quotationDate });
@@ -871,7 +956,7 @@ router.put('/:id', requirePermission('quotation.management'), async (req, res) =
       if (!dealer && !data.customerName) throw routeError(422, 'customerName is required for walk-in quotations.');
       await assertWarehousesInBranch((data.items || []).map(item => item.warehouse), req.branchId, { session });
       const { fields } = await priceQuotation(data, dealer, req.branchId, session, quotation.approvalReasons || [], {
-        maxStaffDiscountPercent: staffDiscountLimitFor(req.user),
+        maxStaffDiscountPercent: quotationDiscountLimit(req.user),
       });
       fields.items = await applyQuotationUomSnapshots(fields.items, { session, at: data.quotationDate });
       fields.items = await applyQuotationStockSnapshot(fields.items, req.branchId, { session });

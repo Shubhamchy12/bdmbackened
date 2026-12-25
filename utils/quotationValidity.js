@@ -26,6 +26,25 @@ export function effectiveValidUntil(value) {
   return date;
 }
 
+const HOUR_MS = 60 * 60 * 1000;
+
+/**
+ * Default "valid until" when the client sends none: 24 hours after the lead was assigned to the
+ * executive, or 24 hours from now when there is no lead. A lead assigned more than a day ago would
+ * give a quotation that is already expired, so it falls back to 24 hours from now. Never earlier
+ * than the quotation date.
+ */
+export function defaultQuotationValidUntil({ assignedAt = null, quotationDate = null, now = new Date() } = {}) {
+  const assigned = assignedAt ? new Date(assignedAt) : null;
+  let until = new Date((assigned && !Number.isNaN(assigned.getTime()) ? assigned : now).getTime() + 24 * HOUR_MS);
+  if (until.getTime() <= now.getTime()) until = new Date(now.getTime() + 24 * HOUR_MS);
+  const dated = quotationDate ? new Date(quotationDate) : null;
+  if (dated && !Number.isNaN(dated.getTime()) && until.getTime() < dated.getTime()) {
+    until = new Date(dated.getTime() + 24 * HOUR_MS);
+  }
+  return until;
+}
+
 export function quotationValidity(quotation, now = new Date()) {
   const expiresAt = effectiveValidUntil(quotation?.validUntil);
   // A split parent is a historical record; it must never be reported as expired.
