@@ -139,6 +139,18 @@ const customerSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+// A GeoJSON point without coordinates ({ type: 'Point' } from the defaults above)
+// cannot be stored under a 2dsphere index: MongoDB rejects the whole insert with
+// "Can't extract geo keys". Drop any location that has no real [lng, lat] pair.
+const GEO_PATHS = ['location', 'billingLocation', 'deliveryLocation'];
+customerSchema.pre('validate', function dropEmptyGeoPoints() {
+  for (const path of GEO_PATHS) {
+    const coords = this.get(`${path}.coordinates`);
+    const valid = Array.isArray(coords) && coords.length === 2 && coords.every((n) => Number.isFinite(Number(n)));
+    if (!valid) this.set(path, undefined);
+  }
+});
+
 customerSchema.index({ name: 'text', contactNumber: 'text', customerCode: 'text', email: 'text' });
 customerSchema.index({ customerType: 1, status: 1 });
 customerSchema.index({ customerCategory: 1 });

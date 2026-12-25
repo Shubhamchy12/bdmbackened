@@ -25,6 +25,7 @@ import { staffDiscountLimitFor } from '../services/orderPricingService.js';
 import { convertQuotationCore, conversionFingerprint, conversionSourceKey, findConversionReplay } from '../services/quotationConversionService.js';
 import { assertQuotationMatchesRequest, refreshAndFingerprintRequest } from '../services/dealerOrderRequestService.js';
 import { syncAutomaticApprovalRequest } from '../services/approvalRequestService.js';
+import { ensureCustomerFromQuotation } from '../services/customerFromQuotation.js';
 import { protect, requireAnyPermission, requirePermission, userHasPermission } from '../middleware/auth.js';
 import { assertQuotationTypeAllowed, assertSalesOrderTypeAllowed, resolveCustomerType } from '../services/customerTypeAccess.js';
 import Warehouse from '../models/Warehouse.js';
@@ -1143,6 +1144,11 @@ router.patch('/:id/status', requirePermission('quotation.management'), async (re
       }
     });
     if (status === 'sent') await markLeadProposalSent(quotation, req);
+    if (status === 'accepted') {
+      // Walk-in customer who accepted: add them to Customer Master. Never blocks the status change.
+      try { await ensureCustomerFromQuotation(quotation, req.user._id); }
+      catch (error) { console.error('[quotation] customer master sync failed:', error.message); }
+    }
     return res.json({
       success: true,
       message: `Quotation marked as ${status}.`,

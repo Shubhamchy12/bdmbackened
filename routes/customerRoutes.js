@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import Customer from '../models/Customer.js';
 import { protect, requirePermission, requireAnyPermission } from '../middleware/auth.js';
+import { syncCustomersFromQuotations } from '../services/customerFromQuotation.js';
 
 const router = Router();
 
@@ -58,6 +59,20 @@ router.get('/:id', canViewCustomers, async (req, res) => {
     const c = await Customer.findById(req.params.id).populate('assignedSalesExecutive', 'name').lean();
     if (!c) return res.status(404).json({ success: false, message: 'Customer not found.' });
     res.json({ success: true, data: c });
+  } catch (e) { res.status(500).json({ success: false, message: e.message }); }
+});
+
+// POST /api/v1/customers/sync-from-quotations
+// Adds every walk-in customer with an accepted / converted quotation to Customer Master
+// (skips numbers that already exist). New acceptances are added automatically.
+router.post('/sync-from-quotations', requireAnyPermission('dealer.master', 'customer.master', 'customer.view'), async (req, res) => {
+  try {
+    const result = await syncCustomersFromQuotations({ branch: req.branchScope, actorId: req.user._id });
+    res.json({
+      success: true,
+      message: result.created ? `${result.created} customer(s) added from quotations.` : 'No new customers to add.',
+      data: result,
+    });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 });
 
