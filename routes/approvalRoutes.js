@@ -10,6 +10,11 @@ import PurchaseReturn from '../models/PurchaseReturn.js';
 import SalesReturn from '../models/SalesReturn.js';
 import StockAdjustment from '../models/StockAdjustment.js';
 import PhysicalStockAudit from '../models/PhysicalStockAudit.js';
+import Complaint from '../models/Complaint.js';
+import Expense from '../models/Expense.js';
+import Leave from '../models/Leave.js';
+import '../models/Employee.js';
+import '../models/User.js';
 import { protect, requireAnyPermission, userHasPermission } from '../middleware/auth.js';
 import { requireBranch } from '../utils/branchScope.js';
 import { generateBranchNumber } from '../utils/branchSequence.js';
@@ -224,6 +229,115 @@ router.get('/stats', readApprovalPermissions, async (req, res) => {
       ]),
     ]);
     return res.json({ success: true, data: { total, pending, approved, rejected, byType } });
+  } catch (error) {
+    return sendRouteError(res, error);
+  }
+});
+
+// GET /api/v1/approvals/documents?kind=&status=&search=&page=&limit=
+// Read-only "All Documents" view: every quotation, sales order, purchase order, sales
+// return, stock adjustment, complaint, expense and leave in the branch with its status,
+// whether or not it needed an approval. Each source is shown only to users holding a
+// permission for it. Declared before /:id so "documents" is never read as an id.
+const DOCUMENT_SOURCES = [
+  {
+    kind: 'quotation', label: 'Quotation', Model: Quotation, permissions: ['quotation.management', 'sales.order.approve'],
+    select: 'quotationNumber quotationDate status approvalStatus dealerName customerName customerPhone grandTotal createdBy createdAt',
+    populate: ['createdBy', 'name'],
+    row: (d) => ({ number: d.quotationNumber, date: d.quotationDate || d.createdAt, party: d.dealerName || d.customerName, phone: d.customerPhone, amount: d.grandTotal, status: d.status, approvalStatus: d.approvalStatus, by: d.createdBy?.name }),
+    pending: (d) => d.status === 'pending_approval' || d.approvalStatus === 'pending',
+  },
+  {
+    kind: 'sales_order', label: 'Sales Order', Model: SalesOrder, permissions: ['sales.order.approve', 'finance.management', 'sales.order.create'],
+    select: 'orderNumber orderDate status approvalStatus dealerName customerName customerPhone grandTotal createdBy createdAt',
+    populate: ['createdBy', 'name'],
+    row: (d) => ({ number: d.orderNumber, date: d.orderDate || d.createdAt, party: d.dealerName || d.customerName, phone: d.customerPhone, amount: d.grandTotal, status: d.status, approvalStatus: d.approvalStatus, by: d.createdBy?.name }),
+    pending: (d) => d.approvalStatus === 'pending',
+  },
+  {
+    kind: 'purchase_order', label: 'Purchase Order', Model: PurchaseOrder, permissions: ['po.approve'],
+    select: 'poNumber poDate status approvalStatus supplierName grandTotal createdBy createdAt',
+    populate: ['createdBy', 'name'],
+    row: (d) => ({ number: d.poNumber, date: d.poDate || d.createdAt, party: d.supplierName, amount: d.grandTotal, status: d.status, approvalStatus: d.approvalStatus, by: d.createdBy?.name }),
+    pending: (d) => d.status === 'pending_approval' || d.approvalStatus === 'pending',
+  },
+  {
+    kind: 'sales_return', label: 'Sales Return', Model: SalesReturn, permissions: ['credit.note', 'finance.management'],
+    select: 'returnNumber returnDate status dealerName customerName grandTotal createdBy createdAt',
+    populate: ['createdBy', 'name'],
+    row: (d) => ({ number: d.returnNumber, date: d.returnDate || d.createdAt, party: d.dealerName || d.customerName, amount: d.grandTotal, status: d.status, by: d.createdBy?.name }),
+    pending: (d) => ['pending', 'pending_approval'].includes(d.status),
+  },
+  {
+    kind: 'stock_adjustment', label: 'Stock Adjustment', Model: StockAdjustment, permissions: ['stock.adjustment.approve'],
+    select: 'adjustmentNumber adjustmentDate status reason createdBy createdAt',
+    populate: ['createdBy', 'name'],
+    row: (d) => ({ number: d.adjustmentNumber, date: d.adjustmentDate || d.createdAt, party: d.reason, status: d.status, by: d.createdBy?.name }),
+    pending: (d) => d.status === 'submitted',
+  },
+  {
+    kind: 'complaint', label: 'Complaint', Model: Complaint, permissions: ['complaint.management', 'finance.management'],
+    select: 'complaintNumber status dealerName customerName customerPhone category createdByName createdAt',
+    row: (d) => ({ number: d.complaintNumber, date: d.createdAt, party: d.customerName || d.dealerName, phone: d.customerPhone, status: d.status, note: d.category, by: d.createdByName }),
+    pending: (d) => d.status === 'finance_review',
+  },
+  {
+    kind: 'expense', label: 'Expense', Model: Expense, permissions: ['expense.approve', 'expense.management'],
+    select: 'expenseNumber status employeeName category amount description createdAt',
+    row: (d) => ({ number: d.expenseNumber, date: d.createdAt, party: d.employeeName, amount: d.amount, status: d.status, note: d.description }),
+    pending: (d) => ['pending', 'submitted'].includes(String(d.status || '').toLowerCase()),
+  },
+  {
+    kind: 'leave', label: 'Leave', Model: Leave, permissions: ['leave.management', 'hrms.management'],
+    select: 'employee leaveType fromDate toDate reason status createdAt',
+    populate: ['employee', 'name empId'],
+    row: (d) => ({ number: d.employee?.empId || 'Leave', date: d.fromDate || d.createdAt, party: d.employee?.name, status: d.status, note: `${d.leaveType || ''} leave · ${d.reason || ''}` }),
+    pending: (d) => d.status === 'Pending',
+  },
+];
+
+router.get('/documents', async (req, res) => {
+  try {
+    const { kind, status, search } = req.query;
+    const p = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
+    const l = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
+    const allowed = DOCUMENT_SOURCES.filter((source) => source.permissions.some((perm) => userHasPermission(req.user, perm)));
+    if (!allowed.length) return res.status(403).json({ success: false, message: 'Access denied.' });
+    const sources = kind ? allowed.filter((source) => source.kind === kind) : allowed;
+    const PER_SOURCE = 300;
+
+    const lists = await Promise.all(sources.map(async (source) => {
+      let query = source.Model.find({ branch: req.branchScope }).sort({ createdAt: -1 }).limit(PER_SOURCE).select(source.select);
+      if (source.populate) query = query.populate(source.populate[0], source.populate[1]);
+      const docs = await query.lean().catch(() => []);
+      return docs.map((doc) => ({
+        _id: doc._id,
+        kind: source.kind,
+        kindLabel: source.label,
+        createdAt: doc.createdAt,
+        needsApproval: Boolean(source.pending(doc)),
+        ...source.row(doc),
+      }));
+    }));
+
+    let rows = lists.flat();
+    const counts = Object.fromEntries(allowed.map((source) => [source.kind, 0]));
+    lists.flat().forEach((row) => { counts[row.kind] = (counts[row.kind] || 0) + 1; });
+    if (status === 'pending') rows = rows.filter((row) => row.needsApproval);
+    else if (status) rows = rows.filter((row) => String(row.status || '').toLowerCase() === String(status).toLowerCase());
+    if (search) {
+      const term = String(search).trim().toLowerCase();
+      rows = rows.filter((row) => [row.number, row.party, row.phone, row.by, row.note]
+        .some((value) => String(value || '').toLowerCase().includes(term)));
+    }
+    rows.sort((a, b) => new Date(b.createdAt || 0) - new Date(a.createdAt || 0));
+    const total = rows.length;
+    return res.json({
+      success: true,
+      data: rows.slice((p - 1) * l, p * l),
+      kinds: allowed.map((source) => ({ kind: source.kind, label: source.label, count: counts[source.kind] || 0 })),
+      pagination: { currentPage: p, totalPages: Math.ceil(total / l), totalItems: total },
+    });
   } catch (error) {
     return sendRouteError(res, error);
   }
