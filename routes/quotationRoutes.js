@@ -707,6 +707,21 @@ router.put('/freight-config', requireAnyPermission('sales.order.create', 'quotat
   }
 });
 
+// POST /api/v1/quotations/resolve-location { location }
+// Latitude / longitude from a pasted Google Maps link (short maps.app.goo.gl links are
+// followed) or "LAT, LNG". Used by Branch Master to fill the branch location.
+router.post('/resolve-location', requireAnyPermission('branch.master', 'quotation.management'), async (req, res) => {
+  try {
+    const raw = String(req.body?.location ?? '').trim().slice(0, 1000);
+    let point = raw ? parseLocation(raw) : null;
+    if (!point && isMapsLink(raw)) point = await resolveShortLink(raw);
+    if (!point) return res.json({ success: true, data: { ok: false, message: 'Link se location nahi mili. Google Maps mein jagah khol ke poora link ya "lat, lng" copy karein.' } });
+    return res.json({ success: true, data: { ok: true, ...point } });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Could not read the location.' });
+  }
+});
+
 // POST /api/v1/quotations/freight-estimate { location }
 // Freight from the active branch to a pasted Google Maps link or "LAT, LNG". Answers 200 with
 // ok:false and a message when the point or the branch location is missing, so the form can
