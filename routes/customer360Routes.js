@@ -6,6 +6,8 @@ import SalesOrder from '../models/SalesOrder.js';
 import Invoice from '../models/Invoice.js';
 import Payment from '../models/Payment.js';
 import Complaint from '../models/Complaint.js';
+import Quotation from '../models/Quotation.js';
+import Lead from '../models/Lead.js';
 import '../models/User.js';
 import '../models/DealerType.js';
 import '../models/DealerCategory.js';
@@ -323,6 +325,65 @@ const buildCustomerDetailsBase = async (customer, mobile) => {
   };
 };
 
+// "9876543210" -> regex that also matches "+91 98765-43210" style stored values.
+const phoneRegex = (mobile) => new RegExp(`${mobile.split('').join('\\D*')}$`);
+const branchPart = (req) => (req.branchScope ? { branch: req.branchScope } : {});
+
+// Quotations for this number (and dealer, if any). Sales executives see only their own.
+const loadQuotations = async (req, mobile, dealerId) => {
+  const rows = await Quotation.find({
+    ...branchPart(req),
+    ...(req.user.role === 'sales_executive' ? { createdBy: req.user._id } : {}),
+    status: { $nin: ['split'] },
+    $or: [{ customerPhone: phoneRegex(mobile) }, ...(dealerId ? [{ dealer: dealerId }] : [])],
+  }).sort({ quotationDate: -1 }).limit(LIST_LIMIT)
+    .select('quotationNumber quotationDate validUntil status grandTotal receivedAmount items.productName createdBy')
+    .populate('createdBy', 'name').lean();
+  return rows.map((q) => ({
+    _id: q._id, quotationNumber: q.quotationNumber, quotationDate: q.quotationDate, validUntil: q.validUntil,
+    status: q.status, grandTotal: q.grandTotal || 0, receivedAmount: q.receivedAmount || 0,
+    balanceAmount: Math.max(0, (q.grandTotal || 0) - (q.receivedAmount || 0)),
+    itemCount: (q.items || []).length, createdBy: q.createdBy?.name || '',
+  }));
+};
+
+// No dealer / customer master record: build the view from the CRM lead and the
+// quotations made for this number, so a walk-in customer is still found.
+const buildLeadDetails = async (req, mobile) => {
+  const leadFilter = {
+    ...branchPart(req),
+    $or: [{ phone: phoneRegex(mobile) }, { alternatePhone: phoneRegex(mobile) }],
+    ...(req.user.role === 'sales_executive' ? { $and: [{ $or: [{ assignedTo: req.user._id }, { createdBy: req.user._id }] }] } : {}),
+  };
+  const [lead, quotations] = await Promise.all([
+    Lead.findOne(leadFilter).sort({ createdAt: -1 }).populate('assignedTo', 'name').lean(),
+    loadQuotations(req, mobile),
+  ]);
+  if (!lead && !quotations.length) return null;
+  const latestQuote = quotations.length
+    ? await Quotation.findById(quotations[0]._id).select('customerName customerAddress customerType deliveryPincode').lean()
+    : null;
+  const pseudo = {
+    _id: lead?._id || quotations[0]._id,
+    name: lead?.businessName || lead?.name || latestQuote?.customerName || 'Customer',
+    customerCode: lead?.leadNumber || '',
+    contactNumber: mobile,
+    whatsappNumber: lead?.alternatePhone || '',
+    city: lead?.city || '',
+    billingAddress: lead?.address || latestQuote?.customerAddress || '',
+    status: lead?.status || 'quotation',
+    customerType: latestQuote?.customerType || 'retail',
+    customerCategory: lead?.customerType || '',
+    assignedSalesExecutive: lead?.assignedTo || null,
+  };
+  const details = await buildCustomerDetails(pseudo, mobile);
+  details.type = 'lead';
+  details.profile.type = 'lead';
+  details.profile.ownerName = lead?.businessName ? lead.name : '';
+  details.quotations = quotations;
+  return details;
+};
+
 // GET /api/v1/customer-360/lookup?mobile=9876543210[&type=dealer|customer&id=<objectId>]
 router.get('/lookup', requirePermission('lead.view'), async (req, res) => {
   try {
@@ -349,15 +410,19 @@ router.get('/lookup', requirePermission('lead.view'), async (req, res) => {
 
     const notFound = () => res.status(404).json({ success: false, message: 'No customer found for this number.' });
 
+    const withQuotations = async (details, dealerId) => (details
+      ? { ...details, quotations: await loadQuotations(req, mobile, dealerId) }
+      : details);
+
     if (type === 'dealer') {
       const dealer = await loadDealer({ _id: id });
       if (!dealer) return notFound();
-      return res.json({ success: true, data: { matches: [], details: await buildDealerDetails(dealer) } });
+      return res.json({ success: true, data: { matches: [], details: await withQuotations(await buildDealerDetails(dealer), dealer._id) } });
     }
     if (type === 'customer') {
       const customer = await loadCustomer({ _id: id });
       if (!customer) return notFound();
-      return res.json({ success: true, data: { matches: [], details: await buildCustomerDetails(customer, mobile) } });
+      return res.json({ success: true, data: { matches: [], details: await withQuotations(await buildCustomerDetails(customer, mobile)) } });
     }
 
     const [dealers, customers] = await Promise.all([
@@ -369,13 +434,18 @@ router.get('/lookup', requirePermission('lead.view'), async (req, res) => {
       ...customers.map((c) => ({ id: c._id, type: 'customer', name: c.name, code: c.customerCode || '', city: c.city || '' })),
     ];
 
-    if (matches.length === 0) return notFound();
+    if (matches.length === 0) {
+      // Not in Dealer / Customer master: fall back to the lead and its quotations.
+      const leadDetails = await buildLeadDetails(req, mobile);
+      if (!leadDetails) return notFound();
+      return res.json({ success: true, data: { matches: [], details: leadDetails } });
+    }
     if (matches.length > 1) return res.json({ success: true, data: { matches, details: null } });
 
     const only = matches[0];
     const details = only.type === 'dealer'
-      ? await buildDealerDetails(await loadDealer({ _id: only.id }))
-      : await buildCustomerDetails(await loadCustomer({ _id: only.id }), mobile);
+      ? await withQuotations(await buildDealerDetails(await loadDealer({ _id: only.id })), only.id)
+      : await withQuotations(await buildCustomerDetails(await loadCustomer({ _id: only.id }), mobile));
     return res.json({ success: true, data: { matches, details } });
   } catch (e) {
     return res.status(500).json({ success: false, message: e.message });

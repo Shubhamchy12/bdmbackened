@@ -2,6 +2,7 @@ import { Router } from 'express';
 import Voucher from '../models/Voucher.js';
 import BankAccount from '../models/BankAccount.js';
 import LedgerAccount from '../models/LedgerAccount.js';
+import Quotation from '../models/Quotation.js';
 import { protect, requirePermission } from '../middleware/auth.js';
 
 const router = Router();
@@ -139,7 +140,14 @@ router.patch('/:id/post', requirePermission('finance.management'), async (req, r
 
 router.patch('/:id/cancel', requirePermission('finance.management'), async (req, res) => {
   try {
-    const v = await Voucher.findByIdAndUpdate(req.params.id, { status: 'cancelled' }, { new: true });
+    // Only the request that actually flips the status reverses the money effects.
+    const before = await Voucher.findOneAndUpdate({ _id: req.params.id, status: { $ne: 'cancelled' } }, { status: 'cancelled' });
+    if (before?.quotation && before.status === 'posted') {
+      // Receipt taken against a quotation: give the amount back to its balance.
+      await Quotation.findByIdAndUpdate(before.quotation, { $inc: { receivedAmount: -(before.totalAmount || 0) } });
+      if (before.bankAccount) await BankAccount.findByIdAndUpdate(before.bankAccount, { $inc: { currentBalance: -(before.totalAmount || 0) } });
+    }
+    const v = await Voucher.findById(req.params.id);
     res.json({ success: true, message: 'Voucher cancelled.', data: v });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 });

@@ -169,6 +169,11 @@ const quotationSchema = new mongoose.Schema(
     otherCharges: { type: Number, default: 0 },
     roundOff: { type: Number, default: 0 },
     grandTotal: { type: Number, default: 0 },
+    // Money already received from the customer against this quotation
+    // (Receipt Vouchers posted from Voucher Entry → Accepted Quotations).
+    receivedAmount: { type: Number, default: 0, min: 0 },
+    // Set when the quotation is first marked as sent (manual or by email).
+    sentAt: { type: Date },
     status: {
       type: String,
       enum: [
@@ -240,6 +245,9 @@ const quotationSchema = new mongoose.Schema(
     splitPlanHash: { type: String, default: '' },
     remarks: { type: String, default: '' },
     termsAndConditions: { type: String, default: '' },
+    // Public link to the PDF uploaded for WhatsApp sharing (uploads/quotations/).
+    sharePdfUrl: { type: String, default: '' },
+    sharePdfAt: { type: Date },
     tallySyncStatus: { type: String, enum: ['not_synced', 'pending', 'synced', 'failed'], default: 'not_synced' },
     createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
   },

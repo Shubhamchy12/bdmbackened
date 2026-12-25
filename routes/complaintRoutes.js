@@ -8,6 +8,10 @@ import SalesOrder from '../models/SalesOrder.js';
 import Invoice from '../models/Invoice.js';
 import SalesReturn from '../models/SalesReturn.js';
 import User from '../models/User.js';
+import Customer from '../models/Customer.js';
+import Lead from '../models/Lead.js';
+import Quotation from '../models/Quotation.js';
+import { parseMobile, mobileVariants } from '../utils/dealerLookup.js';
 import { protect, requirePermission, requireAnyPermission } from '../middleware/auth.js';
 import { getAccessPolicyScope } from '../services/accessPolicyService.js';
 import { createNotificationEvent } from '../services/notificationService.js';
@@ -117,7 +121,7 @@ router.get('/', requirePermission('complaint.management'), async (req, res) => {
     if (search) {
       const escaped = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const regex = new RegExp(escaped, 'i');
-      filter.$or = [{ complaintNumber: regex }, { dealerName: regex }, { orderNumber: regex }, { invoiceNumber: regex }];
+      filter.$or = [{ complaintNumber: regex }, { dealerName: regex }, { customerName: regex }, { customerPhone: regex }, { orderNumber: regex }, { invoiceNumber: regex }];
     }
     if (status) filter.status = status;
     if (priority) filter.priority = priority;
@@ -234,6 +238,97 @@ router.get('/sources/dealer/:dealerId', requirePermission('complaint.management'
   }
 });
 
+// GET /api/v1/complaints/sources/customer?mobile=9876543210
+// Everything a retail / walk-in customer bought, so a complaint can be raised
+// against the right order / invoice line: profile, returnable invoices (with the
+// quantity still returnable per line), sales orders and accepted quotations.
+router.get('/sources/customer', requirePermission('complaint.management'), async (req, res) => {
+  try {
+    const mobile = parseMobile(req.query.mobile);
+    if (!mobile) return res.status(400).json({ success: false, message: 'Enter the full 10-digit mobile number.' });
+    const variants = mobileVariants(mobile);
+    const phoneRx = new RegExp(`${mobile.split('').join('\\D*')}$`);
+
+    const [customer, lead, invoices, orders, quotations] = await Promise.all([
+      Customer.findOne({ $or: [{ contactNumber: { $in: variants } }, { whatsappNumber: { $in: variants } }] })
+        .select('name customerCode contactNumber city billingAddress deliveryAddress gstin').lean(),
+      Lead.findOne({ branch: req.branchScope, $or: [{ phone: phoneRx }, { alternatePhone: phoneRx }] })
+        .sort({ createdAt: -1 }).select('name businessName leadNumber city address').lean(),
+      Invoice.find({
+        branch: req.branchScope,
+        buyerPhone: { $in: variants },
+        status: { $nin: ['draft', 'cancelled'] },
+        gstType: 'output',
+      }).select('invoiceNumber invoiceDate invoiceType status salesOrder orderNumber grandTotal items')
+        .sort({ invoiceDate: -1 }).limit(30).lean(),
+      SalesOrder.find({ branch: req.branchScope, customerPhone: { $in: variants }, status: { $nin: ['draft', 'cancelled'] } })
+        .select('orderNumber orderDate status grandTotal items.productName items.productCode items.quantity items.unit')
+        .sort({ orderDate: -1 }).limit(30).lean(),
+      Quotation.find({ branch: req.branchScope, customerPhone: phoneRx, status: { $in: ['accepted', 'converted'] } })
+        .select('quotationNumber quotationDate status grandTotal customerName customerAddress items.productName items.productCode items.quantity items.unit')
+        .sort({ quotationDate: -1 }).limit(20).lean(),
+    ]);
+
+    // An invoice can carry a return only if it is a live tax invoice on a dispatched / delivered order.
+    const returnableOrders = new Set((await SalesOrder.find({
+      _id: { $in: invoices.map((inv) => inv.salesOrder).filter(Boolean) },
+      branch: req.branchScope,
+      status: { $in: ['dispatched', 'delivered'] },
+    }).select('_id').lean()).map((o) => String(o._id)));
+
+    const invoiceRows = [];
+    for (const invoice of invoices) {
+      const returnable = invoice.invoiceType === 'tax_invoice' && ['generated', 'sent'].includes(invoice.status)
+        && invoice.salesOrder && returnableOrders.has(String(invoice.salesOrder));
+      const committed = returnable ? await getCommittedReturnQuantities(invoice._id, req.branchId) : new Map();
+      invoiceRows.push({
+        _id: invoice._id,
+        invoiceNumber: invoice.invoiceNumber,
+        invoiceDate: invoice.invoiceDate,
+        orderNumber: invoice.orderNumber,
+        salesOrder: invoice.salesOrder,
+        grandTotal: invoice.grandTotal || 0,
+        returnable: Boolean(returnable),
+        items: (invoice.items || []).map((item) => ({
+          _id: item._id,
+          productName: item.productName,
+          productCode: item.productCode,
+          quantity: item.quantity,
+          unit: item.unit,
+          shade: item.shade,
+          batch: item.batch,
+          remainingReturnQty: returnable ? Math.max(0, Number(item.quantity || 0) - (committed.get(String(item._id)) || 0)) : 0,
+        })),
+      });
+    }
+
+    const name = customer?.name || lead?.businessName || lead?.name || quotations[0]?.customerName || '';
+    if (!name && !invoiceRows.length && !orders.length) {
+      return res.status(404).json({ success: false, message: 'No customer found for this number.' });
+    }
+    return res.json({
+      success: true,
+      data: {
+        profile: {
+          customer: customer?._id || null,
+          name,
+          code: customer?.customerCode || lead?.leadNumber || '',
+          mobile,
+          city: customer?.city || lead?.city || '',
+          address: customer?.billingAddress || customer?.deliveryAddress || lead?.address || quotations[0]?.customerAddress || '',
+          gstin: customer?.gstin || '',
+          source: customer ? 'customer' : lead ? 'lead' : 'quotation',
+        },
+        invoices: invoiceRows,
+        orders,
+        quotations,
+      },
+    });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
 router.get('/:id', requireAnyPermission('complaint.management', 'warehouse.verification', 'finance.management'), async (req, res) => {
   try {
     const scope = await getComplaintScope(req);
@@ -271,6 +366,16 @@ router.post('/', requirePermission('complaint.management'), async (req, res) => 
       createdByName: req.user.name,
     };
     if (!data.description) throw routeError(422, 'Complaint description is required.');
+
+    // Customer (retail / walk-in) details, used when there is no dealer.
+    const customerPhoneDigits = String(req.body.customerPhone || '').replace(/\D/g, '');
+    if (customerPhoneDigits && customerPhoneDigits.length !== 10) throw routeError(422, 'Customer mobile must be 10 digits.');
+    if (customerPhoneDigits) data.customerPhone = customerPhoneDigits;
+    if (trimmed(req.body.customerName)) data.customerName = trimmed(req.body.customerName).slice(0, 150);
+    if (req.body.customer) {
+      if (!mongoose.isValidObjectId(req.body.customer)) throw routeError(422, 'Invalid customer.');
+      data.customer = req.body.customer;
+    }
 
     const evidenceSelectors = rawComplaintPhotos.map((photo, index) => {
       const evidenceId = trimmed(photo?.evidence);
@@ -432,7 +537,7 @@ router.post('/', requirePermission('complaint.management'), async (req, res) => 
       event: 'complaint_raised',
       eventKey: `complaint:${complaint._id}:raised`,
       title: `Complaint ${complaint.complaintNumber} raised`,
-      body: `${complaint.dealerName || 'A customer'} raised a ${complaint.priority || 'normal'} priority complaint.`,
+      body: `${complaint.customerName || complaint.dealerName || 'A customer'} raised a ${complaint.priority || 'normal'} priority complaint.`,
       deepLink: '/complaints/dashboard',
       data: { complaintId: complaint._id, complaintNumber: complaint.complaintNumber },
       actor: req.user._id,

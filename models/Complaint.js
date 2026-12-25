@@ -78,6 +78,10 @@ const complaintSchema = new mongoose.Schema(
     // Linked entities
     dealer: { type: mongoose.Schema.Types.ObjectId, ref: 'Dealer' },
     dealerName: String,
+    // Retail / walk-in customer who raised the complaint (no dealer).
+    customer: { type: mongoose.Schema.Types.ObjectId, ref: 'Customer' },
+    customerName: { type: String, trim: true },
+    customerPhone: { type: String, trim: true },
     salesOrder: { type: mongoose.Schema.Types.ObjectId, ref: 'SalesOrder' },
     orderNumber: String,
     invoice: { type: mongoose.Schema.Types.ObjectId, ref: 'Invoice' },

@@ -1,5 +1,10 @@
 import { Router } from 'express';
 import mongoose from 'mongoose';
+import fs from 'fs';
+import path from 'path';
+import crypto from 'crypto';
+import multer from 'multer';
+import { fileURLToPath } from 'url';
 import Quotation from '../models/Quotation.js';
 import QuotationConversion from '../models/QuotationConversion.js';
 import DealerOrderRequest from '../models/DealerOrderRequest.js';
@@ -80,7 +85,7 @@ const SERVER_MANAGED_FIELDS = new Set([
   // Stock holds and split lineage are server-owned: a client must never be able
   // to claim held stock or forge a split relationship through the edit endpoint.
   'holdStatus', 'heldAt', 'heldBy', 'holdExpiresAt', 'holdExpiryState', 'holdExpiryVersion',
-  'holdExpiredAt', 'holdReleasedAt', 'holdConsumedAt', 'holdExpiryReason', 'holdExtensions',
+  'holdExpiredAt', 'holdReleasedAt', 'holdConsumedAt', 'holdExpiryReason', 'holdExtensions', 'sentAt',
   'splitGroupId', 'splitRole', 'splitFromQuotation', 'splitQuotations', 'splitAt', 'splitBy', 'splitPlanHash',
 ]);
 const STATUS_TRANSITIONS = {
@@ -240,7 +245,8 @@ router.get('/warehouses', requirePermission('quotation.management'), requireBran
   }
 });
 
-router.get('/', requirePermission('quotation.management'), async (req, res) => {
+// finance.management is allowed read-only access (list + detail) for the Voucher Entry "Sent Quotations" tab.
+router.get('/', requireAnyPermission('quotation.management', 'finance.management'), async (req, res) => {
   try {
     const {
       page = 1, limit = 20, search, status, dealer, dealerType, customer, customerType,
@@ -346,7 +352,7 @@ router.get('/', requirePermission('quotation.management'), async (req, res) => {
     if (needsDerivedFiltering) {
       let candidates = await Quotation.find(filter).sort(sort)
         .populate('dealer', 'businessName dealerCode mobile city')
-        .populate('dealerType', 'name pricingTier').lean();
+        .populate('dealerType', 'name pricingTier').populate('createdBy', 'name').lean();
       candidates = candidates.map(value => withQuotationReadiness(value, null));
       if (includesEffectiveExpired) {
         candidates = candidates.filter(value => value.effectiveStatus === 'expired' || persistedStatuses.includes(value.status));
@@ -374,7 +380,7 @@ router.get('/', requirePermission('quotation.management'), async (req, res) => {
       [data, total] = await Promise.all([
         Quotation.find(filter).sort(sort).skip((p - 1) * l).limit(l)
           .populate('dealer', 'businessName dealerCode mobile city')
-          .populate('dealerType', 'name pricingTier').lean(),
+          .populate('dealerType', 'name pricingTier').populate('createdBy', 'name').lean(),
         Quotation.countDocuments(filter),
       ]);
       data = data.map(value => withQuotationValidity(value));
@@ -729,7 +735,7 @@ router.post('/freight-estimate', requireAnyPermission('sales.order.create', 'quo
   }
 });
 
-router.get('/:id', requirePermission('quotation.management'), async (req, res) => {
+router.get('/:id', requireAnyPermission('quotation.management', 'finance.management'), async (req, res) => {
   try {
     if (!mongoose.isValidObjectId(req.params.id)) throw routeError(422, 'Quotation id is invalid.');
     const quotation = await Quotation.findOne({
@@ -737,7 +743,11 @@ router.get('/:id', requirePermission('quotation.management'), async (req, res) =
       branch: req.branchScope,
       ...quotationActorScope(req),
     })
-      .populate('branch', 'branchCode name city state address phone email gstin')
+      .populate({
+        path: 'branch',
+        select: 'branchCode name legalName city state stateCode pinCode address phone email gstin pan companies',
+        populate: { path: 'companies', select: 'legalName tradeName gstin pan state stateCode address city pinCode phone email isDefault status' },
+      })
       .populate('dealer', 'businessName dealerCode ownerName mobile email city state gstin address creditLimit creditDays currentOutstanding assignedRegion')
       .populate('dealerType', 'name pricingTier')
       .populate('createdBy approvedBy validityHistory.changedBy', 'name email phone')
@@ -1088,6 +1098,7 @@ router.patch('/:id/status', requirePermission('quotation.management'), async (re
         throw routeError(409, 'Quotation cannot be accepted before pricing approval.');
       }
       const statusFields = { status };
+      if (status === 'sent' && !current.sentAt) statusFields.sentAt = new Date();
       if (['approved', 'accepted'].includes(status) && !current.stockQueuedAt) statusFields.stockQueuedAt = new Date();
       quotation = await Quotation.findOneAndUpdate(
         { _id: current._id, branch: req.branchScope, status: current.status, updatedAt: current.updatedAt, ...quotationActorScope(req) },
@@ -1156,7 +1167,7 @@ router.post('/:id/send-email', requirePermission('quotation.management'), async 
     }
     const set = quotation.customerEmail ? {} : { customerEmail: to };
     const canMarkSent = ['draft', 'approved'].includes(quotation.status) && quotation.conversionState !== 'partial';
-    if (canMarkSent) set.status = 'sent';
+    if (canMarkSent) { set.status = 'sent'; if (!quotation.sentAt) set.sentAt = new Date(); }
     let updated = quotation;
     if (Object.keys(set).length) {
       updated = await Quotation.findOneAndUpdate(
@@ -1173,6 +1184,50 @@ router.post('/:id/send-email', requirePermission('quotation.management'), async 
     });
   } catch (error) {
     return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'Could not send the email.' });
+  }
+});
+// POST /quotations/:id/pdf  (multipart, field "pdf")
+// Stores the browser-generated quotation PDF under uploads/quotations/ with an unguessable name
+// and returns its public URL so it can be linked in a WhatsApp message.
+const quotationPdfDir = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'uploads', 'quotations');
+const quotationPdfUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 10 * 1024 * 1024, files: 1 } }).single('pdf');
+const publicOrigin = (req) => {
+  const configured = String(process.env.PUBLIC_API_URL || process.env.BACKEND_URL || '').replace(/\/+$/, '');
+  if (configured) return configured;
+  const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https').split(',')[0].trim();
+  return `${proto}://${req.get('host')}`;
+};
+router.post('/:id/pdf', requirePermission('quotation.management'), (req, res, next) => {
+  quotationPdfUpload(req, res, (err) => {
+    if (!err) return next();
+    const tooBig = err.code === 'LIMIT_FILE_SIZE';
+    return res.status(tooBig ? 413 : 400).json({ success: false, message: tooBig ? 'PDF is larger than 10 MB.' : 'Could not read the uploaded PDF.' });
+  });
+}, async (req, res) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.id)) throw routeError(422, 'Invalid quotation.');
+    const file = req.file;
+    if (!file || file.mimetype !== 'application/pdf') throw routeError(422, 'Upload a PDF file in the "pdf" field.');
+    if (!file.buffer.length || file.buffer.subarray(0, 5).toString('latin1') !== '%PDF-') throw routeError(422, 'The file is not a valid PDF.');
+    const quotation = await Quotation.findOne({ _id: req.params.id, branch: req.branchScope, ...quotationActorScope(req) }).select('sharePdfUrl status');
+    if (!quotation) throw routeError(404, 'Quotation not found.');
+    if (!['draft', 'approved', 'sent', 'accepted'].includes(quotation.status)) {
+      throw routeError(409, `A ${quotation.status.replace(/_/g, ' ')} quotation cannot be sent to the customer.`);
+    }
+    await fs.promises.mkdir(quotationPdfDir, { recursive: true });
+    const fileName = `${crypto.randomBytes(24).toString('hex')}.pdf`;
+    await fs.promises.writeFile(path.join(quotationPdfDir, fileName), file.buffer);
+    const url = `${publicOrigin(req)}/uploads/quotations/${fileName}`;
+    const previous = String(quotation.sharePdfUrl || '');
+    await Quotation.updateOne({ _id: quotation._id }, { $set: { sharePdfUrl: url, sharePdfAt: new Date() } });
+    // Replace the previous file for this quotation (only ever inside the quotations folder).
+    const oldName = path.basename(previous.split('?')[0]);
+    if (previous && /^[a-f0-9]{48}\.pdf$/.test(oldName) && oldName !== fileName) {
+      await fs.promises.unlink(path.join(quotationPdfDir, oldName)).catch(() => {});
+    }
+    return res.json({ success: true, data: { url } });
+  } catch (error) {
+    return res.status(error.status || 500).json({ success: false, message: error.status ? error.message : 'Could not store the PDF.' });
   }
 });
 router.post('/:id/convert', requirePermission('quotation.management'), requirePermission('sales.order.create'), async (req, res) => {

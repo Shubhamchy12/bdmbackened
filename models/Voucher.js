@@ -27,6 +27,10 @@ const voucherSchema = new mongoose.Schema(
     totalAmount: { type: Number, default: 0 },
     narration: { type: String, default: '' },
     referenceNumber: String,
+    // Set when the receipt was taken against an accepted quotation.
+    branch: { type: mongoose.Schema.Types.ObjectId, ref: 'Branch' },
+    quotation: { type: mongoose.Schema.Types.ObjectId, ref: 'Quotation' },
+    customerPhone: String,
 
     // Bank/payment details
     bankAccount: { type: mongoose.Schema.Types.ObjectId, ref: 'BankAccount' },
@@ -47,5 +51,6 @@ const voucherSchema = new mongoose.Schema(
 );
 
 voucherSchema.index({ voucherDate: -1, voucherType: 1 });
+voucherSchema.index({ quotation: 1 }, { sparse: true });
 
 export default mongoose.model('Voucher', voucherSchema);
