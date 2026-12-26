@@ -67,17 +67,37 @@ async function persistedLineVersions(order, session) {
   return new Map((persisted.items || []).map(line => [String(line._id), line]));
 }
 
-export async function reserveSalesOrderInventory(order, { session = null, actor = null, reason = 'Sales Order reservation', expiresInHours = null } = {}) {
+// 'reserved' when every open line is covered, 'partial' when some stock is held and
+// the rest is on backorder, 'none' when nothing could be held yet.
+function reservationStatusOf(order) {
+  if (order.items.every(line => numeric(line.remainingQuantity) <= QUANTITY_TOLERANCE)) return 'consumed';
+  const backorder = order.items.some(line => numeric(line.backorderQuantity) > QUANTITY_TOLERANCE);
+  if (!backorder) return 'reserved';
+  return order.items.some(line => numeric(line.reservedQuantity) > QUANTITY_TOLERANCE) ? 'partial' : 'none';
+}
+
+/**
+ * Reserves stock for every open Sales Order line. By default each line must be
+ * covered in full (the movement guard throws on a shortfall).
+ *
+ * `reserveUpTo` (array, one entry per line) caps how much a line may hold in total,
+ * so an order can be booked with only the stock that exists: the rest stays as
+ * backorder and the order is marked 'partial' (or 'none').
+ */
+export async function reserveSalesOrderInventory(order, { session = null, actor = null, reason = 'Sales Order reservation', expiresInHours = null, reserveUpTo = null } = {}) {
   if (!order) throw conflict('Sales Order is required for stock reservation.');
   if (!session) throw Object.assign(new Error('Sales Order reservation requires an active transaction.'), { status: 500 });
-  const missingByLine = order.items.map((line) => {
+  const missingByLine = order.items.map((line, index) => {
     refreshSalesOrderLine(line);
-    return rounded(Math.max(0, numeric(line.remainingQuantity) - numeric(line.reservedQuantity)));
+    const missing = rounded(Math.max(0, numeric(line.remainingQuantity) - numeric(line.reservedQuantity)));
+    if (!Array.isArray(reserveUpTo)) return missing;
+    const room = rounded(Math.max(0, numeric(reserveUpTo[index]) - numeric(line.reservedQuantity)));
+    return Math.min(missing, room);
   });
   if (!missingByLine.some(quantity => quantity > QUANTITY_TOLERANCE)) {
-    order.reservationStatus = order.items.every(line => numeric(line.remainingQuantity) <= QUANTITY_TOLERANCE)
-      ? 'consumed'
-      : 'reserved';
+    order.reservationStatus = Array.isArray(reserveUpTo)
+      ? reservationStatusOf(order)
+      : order.items.every(line => numeric(line.remainingQuantity) <= QUANTITY_TOLERANCE) ? 'consumed' : 'reserved';
     await order.save(options(session));
     return order;
   }
@@ -122,7 +142,7 @@ export async function reserveSalesOrderInventory(order, { session = null, actor 
     line.dispatchedQuantity = rounded(line.dispatchedQuantity);
     refreshSalesOrderLine(line);
   });
-  order.reservationStatus = 'reserved';
+  order.reservationStatus = Array.isArray(reserveUpTo) ? reservationStatusOf(order) : 'reserved';
   order.reservedAt = order.reservedAt || new Date();
   // A reservation that never expires can hold stock for good. Orders awaiting
   // approval have always had a TTL; callers can now request one explicitly, which

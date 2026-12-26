@@ -17,8 +17,26 @@ const nextCustomerCode = async (prefix, offset) => {
   return `${prefix}-${String(count + 1 + offset).padStart(5, '0')}`;
 };
 
+// Customer has no unique index on the mobile number, so two requests for the same
+// number at the same moment (an accept and an import, or a double click) could both
+// see "not found" and create two records. Requests for one number run one at a time.
+const inFlight = new Map();
+const oncePerMobile = (mobile, task) => {
+  const previous = inFlight.get(mobile) || Promise.resolve();
+  const next = previous.catch(() => {}).then(task);
+  inFlight.set(mobile, next);
+  next.finally(() => { if (inFlight.get(mobile) === next) inFlight.delete(mobile); }).catch(() => {});
+  return next;
+};
+
 /** Returns { customer, created } or null when the quotation has no usable customer. */
 export async function ensureCustomerFromQuotation(quotation, actorId) {
+  const mobile = parseMobile(quotation?.customerPhone);
+  if (!mobile) return null;
+  return oncePerMobile(mobile, () => createIfMissing(quotation, actorId));
+}
+
+async function createIfMissing(quotation, actorId) {
   if (!quotation || quotation.dealer) return null;
   const mobile = parseMobile(quotation.customerPhone);
   const name = String(quotation.customerName || '').trim();
@@ -61,7 +79,14 @@ export async function ensureCustomerFromQuotation(quotation, actorId) {
 }
 
 /** Creates customers for every accepted / converted walk-in quotation (optionally one branch). */
-export async function syncCustomersFromQuotations({ branch, actorId } = {}) {
+let runningSync = null;
+export function syncCustomersFromQuotations(options = {}) {
+  // A second import while one is running waits for it instead of starting another.
+  if (!runningSync) runningSync = runSync(options).finally(() => { runningSync = null; });
+  return runningSync;
+}
+
+async function runSync({ branch, actorId } = {}) {
   const quotations = await Quotation.find({
     ...(branch ? { branch } : {}),
     status: { $in: ['accepted', 'converted'] },

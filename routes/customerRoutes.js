@@ -2,6 +2,7 @@ import { Router } from 'express';
 import Customer from '../models/Customer.js';
 import { protect, requirePermission, requireAnyPermission } from '../middleware/auth.js';
 import { syncCustomersFromQuotations } from '../services/customerFromQuotation.js';
+import Quotation from '../models/Quotation.js';
 
 const router = Router();
 
@@ -35,6 +36,24 @@ router.get('/', canViewCustomers, async (req, res) => {
         .populate('assignedSalesExecutive', 'name').lean(),
       Customer.countDocuments(filter),
     ]);
+    // Money the customer has agreed to through accepted / converted quotations, what was
+    // received against them, and the balance. Outstanding (currentOutstanding) only moves
+    // with invoices and payments, so an accepted-but-not-billed quotation shows ₹0 there.
+    const mobiles = [...new Set(data.map((c) => String(c.contactNumber || '').replace(/\D/g, '').slice(-10)).filter((m) => m.length === 10))];
+    if (mobiles.length) {
+      const rows = await Quotation.aggregate([
+        { $match: { status: { $in: ['accepted', 'converted'] }, customerPhone: { $in: mobiles.flatMap((m) => [m, `+91${m}`, `91${m}`, `0${m}`, `+91 ${m}`]) } } },
+        { $project: { mobile: { $substrCP: [{ $toString: '$customerPhone' }, { $subtract: [{ $strLenCP: { $toString: '$customerPhone' } }, 10] }, 10] }, grandTotal: 1, receivedAmount: { $ifNull: ['$receivedAmount', 0] } } },
+        { $group: { _id: '$mobile', count: { $sum: 1 }, total: { $sum: '$grandTotal' }, received: { $sum: '$receivedAmount' } } },
+      ]);
+      const byMobile = new Map(rows.map((r) => [r._id, r]));
+      data.forEach((c) => {
+        const q = byMobile.get(String(c.contactNumber || '').replace(/\D/g, '').slice(-10));
+        c.quotationSummary = q
+          ? { count: q.count, total: Math.round(q.total * 100) / 100, received: Math.round(q.received * 100) / 100, balance: Math.round(Math.max(0, q.total - q.received) * 100) / 100 }
+          : { count: 0, total: 0, received: 0, balance: 0 };
+      });
+    }
     res.json({ success: true, data, pagination: { currentPage: p, totalPages: Math.ceil(total/l), totalItems: total } });
   } catch (e) { res.status(500).json({ success: false, message: e.message }); }
 });

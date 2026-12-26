@@ -22,7 +22,8 @@ const sendError = (res, error) => {
 
 // Shared item enrichment used by both create and draft-edit, so a PR always
 // carries authoritative productName/code/unit/currentStock/purchaseRate snapshots.
-async function buildRequisitionItems({ branchId, items, warehouseRecord, source }) {
+// Exported for the Sales Order "shortage requisition" (salesOrderRoutes.js).
+export async function buildRequisitionItems({ branchId, items, warehouseRecord, source }) {
   if (!Array.isArray(items) || !items.length) throw purchaseError(422, 'At least one requisition item is required.');
   const productIds = items.map(item => item.product);
   if (productIds.some(id => !mongoose.isValidObjectId(id))) throw purchaseError(422, 'One or more product identifiers are invalid.');

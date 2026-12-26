@@ -12,8 +12,10 @@ import { generateBranchNumber } from '../utils/branchSequence.js';
 import { requestFingerprint as fingerprintRequest } from '../utils/idempotency.js';
 import { postSubledgerEntry } from '../utils/subledgerPosting.js';
 import { restoreCreditToSalesInvoice } from '../utils/invoiceBalance.js';
-import { approveSalesReturn, validateSalesReturnItems } from '../services/salesReturnService.js';
+import { approveSalesReturn, validateSalesReturnItems, validateFinancialItems, FINANCIAL_REASONS } from '../services/salesReturnService.js';
+import { parseMobile, mobileVariants } from '../utils/dealerLookup.js';
 import { lockSalesReturnLineage } from '../services/salesReturnLineageService.js';
+import { getAnnualReturnDates, saveAnnualReturnDates } from '../services/gstReturnSettings.js';
 import { stableUomSnapshot } from '../services/stockUomService.js';
 import { refreshSalesOrderLine, QUANTITY_TOLERANCE } from '../utils/salesOrderInventory.js';
 
@@ -153,7 +155,7 @@ router.get('/', requirePermission('credit.note'), async (req, res) => {
     if (search) {
       const escaped = String(search).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const regex = new RegExp(escaped, 'i');
-      filter.$or = [{ returnNumber: regex }, { dealerName: regex }, { orderNumber: regex }, { invoiceNumber: regex }];
+      filter.$or = [{ returnNumber: regex }, { creditNoteNumber: regex }, { dealerName: regex }, { dealerCode: regex }, { orderNumber: regex }, { invoiceNumber: regex }];
     }
     if (status) filter.status = status;
     if (dealer) filter.dealer = dealer;
@@ -222,6 +224,7 @@ router.get('/orders-for-dealer/:dealerId', requirePermission('credit.note'), asy
       dealer: req.params.dealerId,
       invoice: { $in: eligibleInvoices.map((invoice) => invoice._id) },
       status: { $nin: ['cancelled', 'reversed'] },
+      noteKind: { $ne: 'financial' },
     }).select('invoice items').lean();
     const returned = new Map();
     for (const salesReturn of existing) {
@@ -253,16 +256,190 @@ router.get('/orders-for-dealer/:dealerId', requirePermission('credit.note'), asy
   }
 });
 
+// GET /api/v1/sales-returns/invoices-for-party?dealer=<id> | ?mobile=9876543210 [&kind=financial]
+// Active tax invoices a credit note can be raised against, for a dealer or a retail
+// (no dealer) buyer found by mobile. Goods returns need a dispatched / delivered order and
+// show the quantity still returnable per line; financial notes show the value still
+// creditable per line.
+router.get('/invoices-for-party', requirePermission('credit.note'), async (req, res) => {
+  try {
+    const financial = req.query.kind === 'financial';
+    let partyFilter;
+    if (req.query.dealer) {
+      if (!mongoose.isValidObjectId(req.query.dealer)) throw routeError(422, 'Invalid dealer.');
+      partyFilter = { dealer: req.query.dealer };
+    } else {
+      const mobile = parseMobile(req.query.mobile);
+      if (!mobile) throw routeError(422, 'Enter a dealer or the customer\'s 10-digit mobile number.');
+      partyFilter = { dealer: null, buyerPhone: { $in: mobileVariants(mobile) } };
+    }
+    const invoices = await Invoice.find({
+      branch: req.branchScope,
+      ...partyFilter,
+      status: { $in: ACTIVE_INVOICE_STATUSES },
+      invoiceType: 'tax_invoice',
+      gstType: 'output',
+    }).select('invoiceNumber invoiceDate salesOrder orderNumber grandTotal balanceAmount items status buyerName buyerPhone buyerGstin isInterState')
+      .populate('items.product', 'productCode itemName tileSize images')
+      .sort({ invoiceDate: -1 }).limit(50).lean();
+
+    let eligibleIds = new Set(invoices.map((inv) => String(inv._id)));
+    if (!financial) {
+      const orders = await SalesOrder.find({
+        _id: { $in: invoices.map((inv) => inv.salesOrder).filter(Boolean) },
+        branch: req.branchScope,
+        status: { $in: ['dispatched', 'delivered', 'partially_closed', 'partial_dispatch'] },
+      }).select('_id').lean();
+      const okOrders = new Set(orders.map((o) => String(o._id)));
+      eligibleIds = new Set(invoices.filter((inv) => inv.salesOrder && okOrders.has(String(inv.salesOrder))).map((inv) => String(inv._id)));
+    }
+    const live = await SalesReturn.find({
+      branch: req.branchScope,
+      invoice: { $in: [...eligibleIds] },
+      status: { $nin: ['cancelled', 'reversed'] },
+    }).select('invoice items noteKind').lean();
+    const returnedQty = new Map();
+    const creditedValue = new Map();
+    for (const note of live) {
+      for (const item of note.items || []) {
+        if (!item.invoiceItem) continue;
+        const key = `${note.invoice}:${item.invoiceItem}`;
+        creditedValue.set(key, (creditedValue.get(key) || 0) + Number(item.taxableAmount || 0));
+        if (note.noteKind !== 'financial') returnedQty.set(key, (returnedQty.get(key) || 0) + Number(item.returnQty || 0));
+      }
+    }
+    const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+    const data = invoices.filter((inv) => eligibleIds.has(String(inv._id))).map((inv) => ({
+      _id: inv.salesOrder || inv._id,
+      salesOrder: inv.salesOrder,
+      invoice: inv._id,
+      invoiceNumber: inv.invoiceNumber,
+      invoiceDate: inv.invoiceDate,
+      orderNumber: inv.orderNumber,
+      grandTotal: inv.grandTotal,
+      balanceAmount: inv.balanceAmount,
+      buyerName: inv.buyerName,
+      buyerPhone: inv.buyerPhone,
+      buyerGstin: inv.buyerGstin,
+      isInterState: inv.isInterState,
+      items: (inv.items || []).map((item) => {
+        const key = `${inv._id}:${item._id}`;
+        return {
+          ...item,
+          remainingReturnQty: Math.max(0, Number(item.quantity || 0) - (returnedQty.get(key) || 0)),
+          remainingCreditValue: round2(Math.max(0, Number(item.taxableAmount || 0) - (creditedValue.get(key) || 0))),
+        };
+      }).filter((item) => (financial ? item.remainingCreditValue > 0.004 : item.remainingReturnQty > 0)),
+    })).filter((inv) => inv.items.length > 0);
+    return res.json({ success: true, data });
+  } catch (error) {
+    return res.status(error.status || (error.name === 'CastError' ? 422 : 500)).json({ success: false, message: error.message });
+  }
+});
+
+// GET /api/v1/sales-returns/gstr1?from=YYYY-MM-DD&to=YYYY-MM-DD
+// Issued credit notes in GSTR-1 layout: one row per note per GST rate. Registered
+// recipients (GSTIN) go to CDNR (table 9B), unregistered to CDNUR. Reversed and
+// cancelled notes are left out.
+router.get('/gstr1', requirePermission('credit.note'), async (req, res) => {
+  try {
+    const range = {};
+    if (req.query.from) range.$gte = new Date(`${req.query.from}T00:00:00`);
+    if (req.query.to) range.$lte = new Date(`${req.query.to}T23:59:59.999`);
+    const notes = await SalesReturn.find({
+      branch: req.branchScope,
+      status: { $in: ['credit_issued', 'refund_pending', 'replacement_pending'] },
+      creditNoteNumber: { $type: 'string' },
+      ...(Object.keys(range).length ? { creditNoteDate: range } : {}),
+    }).populate('invoice', 'invoiceNumber invoiceDate isInterState buyerName buyerGstin buyerState buyerStateCode sellerStateCode')
+      .populate('dealer', 'businessName gstin state')
+      .sort({ creditNoteDate: 1 }).lean();
+    const round2 = (v) => Math.round((Number(v) + Number.EPSILON) * 100) / 100;
+    const rows = [];
+    for (const note of notes) {
+      const inv = note.invoice || {};
+      const gstin = inv.buyerGstin || note.dealer?.gstin || '';
+      const byRate = new Map();
+      for (const item of note.items || []) {
+        const rate = Number(item.gstPercentage || 0);
+        const row = byRate.get(rate) || { taxable: 0, gst: 0 };
+        row.taxable += Number(item.taxableAmount || 0);
+        row.gst += Number(item.gstAmount || 0);
+        byRate.set(rate, row);
+      }
+      for (const [rate, v] of byRate) {
+        rows.push({
+          section: gstin ? 'CDNR' : 'CDNUR',
+          recipientGstin: gstin,
+          recipientName: inv.buyerName || note.dealerName || note.customerName || '',
+          noteNumber: note.creditNoteNumber,
+          noteDate: note.creditNoteDate || note.approvalDate,
+          noteType: 'C',
+          originalInvoiceNumber: inv.invoiceNumber || note.invoiceNumber,
+          originalInvoiceDate: inv.invoiceDate,
+          placeOfSupply: [inv.buyerStateCode, inv.buyerState || note.dealer?.state].filter(Boolean).join('-'),
+          reverseCharge: 'N',
+          supplyType: inv.isInterState ? 'Inter State' : 'Intra State',
+          noteValue: round2(note.grandTotal),
+          rate,
+          taxableValue: round2(v.taxable),
+          igst: inv.isInterState ? round2(v.gst) : 0,
+          cgst: inv.isInterState ? 0 : round2(v.gst / 2),
+          sgst: inv.isInterState ? 0 : round2(v.gst - round2(v.gst / 2)),
+          cess: 0,
+          reason: note.noteReason || 'sales_return',
+        });
+      }
+    }
+    return res.json({ success: true, data: rows });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: error.message });
+  }
+});
+
+// GET /api/v1/sales-returns/gst-settings: GSTR-9 filing date per financial year.
+router.get('/gst-settings', requirePermission('credit.note'), async (req, res) => {
+  try {
+    return res.json({ success: true, data: { annualReturnDates: await getAnnualReturnDates() } });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Could not load GST settings.' });
+  }
+});
+
+// PUT /api/v1/sales-returns/gst-settings { annualReturnDates: { "2025-26": "2026-10-15" } }
+router.put('/gst-settings', requirePermission('credit.note'), async (req, res) => {
+  try {
+    if (!['owner', 'super_admin', 'admin', 'finance_manager'].includes(req.user?.role)) {
+      return res.status(403).json({ success: false, message: 'Only an owner, admin or finance manager can change GST filing dates.' });
+    }
+    const saved = await saveAnnualReturnDates(req.body?.annualReturnDates, req.user._id);
+    if (!saved.ok) return res.status(422).json({ success: false, message: saved.message });
+    return res.json({ success: true, data: { annualReturnDates: saved.value } });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Could not save GST settings.' });
+  }
+});
+
 router.get('/:id', requirePermission('credit.note'), async (req, res) => {
   try {
     const salesReturn = await SalesReturn.findOne({ _id: req.params.id, branch: req.branchScope })
-      .populate('dealer', 'businessName dealerCode mobile city')
+      .populate('dealer', 'businessName dealerCode mobile city address state gstin ownerName')
       .populate('salesOrder', 'orderNumber orderDate grandTotal items')
-      .populate('invoice', 'invoiceNumber invoiceDate status')
-      .populate('items.product', 'productCode itemName tileSize images')
+      // Seller / buyer snapshot of the original tax invoice: what a GST credit note
+      // (Rule 53) must quote — GSTINs, addresses, state codes, invoice no. and date.
+      .populate('invoice', 'invoiceNumber invoiceDate status isInterState sellerName sellerGstin sellerAddress sellerState sellerStateCode buyerName buyerCode buyerGstin buyerAddress buyerCity buyerState buyerStateCode buyerPhone items._id items.hsnCode')
+      .populate('createdBy approvedBy reversedBy', 'name')
+      .populate('items.product', 'productCode itemName tileSize images hsnCode')
       .populate('items.warehouse', 'name')
       .lean();
     if (!salesReturn) return res.status(404).json({ success: false, message: 'Sales Return not found.' });
+    // HSN per returned line, from the matching invoice line (or the product).
+    const hsnByLine = new Map((salesReturn.invoice?.items || []).map((line) => [String(line._id), line.hsnCode || '']));
+    salesReturn.items = (salesReturn.items || []).map((item) => ({
+      ...item,
+      hsnCode: hsnByLine.get(String(item.invoiceItem)) || item.product?.hsnCode || '',
+    }));
+    if (salesReturn.invoice) delete salesReturn.invoice.items;
     return res.json({ success: true, data: salesReturn });
   } catch (error) {
     return res.status(error.name === 'CastError' ? 422 : 500).json({ success: false, message: error.name === 'CastError' ? 'Invalid identifier.' : error.message });
@@ -284,37 +461,57 @@ router.post('/', requirePermission('credit.note'), async (req, res) => {
       }
       return res.json({ success: true, message: 'Sales Return already recorded.', data: existingReturn });
     }
-    const dealer = await Dealer.findById(req.body.dealer).lean();
-    if (!dealer) throw routeError(404, 'Dealer not found.');
-    if (!req.body.salesOrder || !req.body.invoice) throw routeError(422, 'An active sales invoice is required.');
-    const [order, invoice] = await Promise.all([
-      SalesOrder.findOne({ _id: req.body.salesOrder, branch: req.branchScope, dealer: dealer._id }).lean(),
-      Invoice.findOne({
-        _id: req.body.invoice,
-        branch: req.branchScope,
-        dealer: dealer._id,
-        status: { $in: ACTIVE_INVOICE_STATUSES },
-        invoiceType: 'tax_invoice',
-      }).lean(),
-    ]);
-    if (!order) throw routeError(404, 'Sales order not found in the active branch.');
-    if (!invoice) throw routeError(404, 'Active sales invoice not found in the active branch.');
-    if (String(invoice.salesOrder) !== String(order._id)) throw routeError(422, 'Invoice, sales order, and dealer lineage do not match.');
-    if (!['dispatched', 'delivered', 'partially_closed', 'partial_dispatch'].includes(order.status)) {
-      throw routeError(422, 'Only invoiced dispatched, delivered, or partially closed sales can be returned.');
-    }
-    if (!['credit_note', 'refund', 'replacement'].includes(req.body.adjustmentType || 'credit_note')) {
+    // goods_return: goods come back. financial: value-only credit note (rate difference,
+    // post-sale discount, excess charged…). A dealer is optional: a retail / walk-in
+    // invoice has no dealer and the buyer's name / mobile come from the invoice.
+    const noteKind = req.body.noteKind === 'financial' ? 'financial' : 'goods_return';
+    const adjustmentType = req.body.adjustmentType || 'credit_note';
+    if (!['credit_note', 'refund', 'replacement'].includes(adjustmentType)) {
       throw routeError(422, 'Invalid sales return adjustment type.');
     }
+    if (noteKind === 'financial' && adjustmentType === 'replacement') {
+      throw routeError(422, 'A value-only credit note cannot be settled by replacement goods.');
+    }
+    let dealer = null;
+    if (req.body.dealer) {
+      dealer = await Dealer.findById(req.body.dealer).lean();
+      if (!dealer) throw routeError(404, 'Dealer not found.');
+    }
+    if (!req.body.invoice) throw routeError(422, 'Select the tax invoice the credit note is against.');
+    const invoice = await Invoice.findOne({
+      _id: req.body.invoice,
+      branch: req.branchScope,
+      dealer: dealer ? dealer._id : null,
+      status: { $in: ACTIVE_INVOICE_STATUSES },
+      invoiceType: 'tax_invoice',
+    }).lean();
+    if (!invoice) throw routeError(404, 'Active tax invoice not found for this party in the active branch.');
+    let order = null;
+    if (noteKind === 'goods_return') {
+      order = await SalesOrder.findOne({ _id: invoice.salesOrder, branch: req.branchScope, dealer: dealer ? dealer._id : null }).lean();
+      if (!order) throw routeError(404, 'Sales order not found in the active branch.');
+      if (req.body.salesOrder && String(req.body.salesOrder) !== String(order._id)) throw routeError(422, 'Invoice, sales order, and party lineage do not match.');
+      if (!['dispatched', 'delivered', 'partially_closed', 'partial_dispatch'].includes(order.status)) {
+        throw routeError(422, 'Only invoiced dispatched, delivered, or partially closed sales can be returned.');
+      }
+    }
+    const noteReason = noteKind === 'financial'
+      ? (FINANCIAL_REASONS.includes(req.body.noteReason) ? req.body.noteReason : 'other')
+      : 'sales_return';
 
     const data = {
       ...req.body,
+      noteKind,
+      noteReason,
+      adjustmentType,
       branch: req.branchId,
-      dealer: dealer._id,
-      dealerName: dealer.businessName,
-      dealerCode: dealer.dealerCode,
-      salesOrder: order._id,
-      orderNumber: order.orderNumber,
+      dealer: dealer ? dealer._id : undefined,
+      dealerName: dealer ? dealer.businessName : (invoice.buyerName || 'Customer'),
+      dealerCode: dealer ? dealer.dealerCode : '',
+      customerName: dealer ? undefined : (invoice.buyerName || ''),
+      customerPhone: dealer ? undefined : (invoice.buyerPhone || ''),
+      salesOrder: order ? order._id : invoice.salesOrder,
+      orderNumber: order ? order.orderNumber : invoice.orderNumber,
       invoice: invoice._id,
       invoiceNumber: invoice.invoiceNumber,
       sourceKey,
@@ -333,9 +530,13 @@ router.post('/', requirePermission('credit.note'), async (req, res) => {
     let salesReturn;
     try {
       await creationSession.withTransaction(async () => {
-        await lockSalesReturnLineage(req.body.items || [], req.branchId, creationSession);
-        data.items = await validateSalesReturnItems(data, invoice, { session: creationSession });
-        await assertWarehousesInBranch(data.items.map((item) => item.warehouse).filter(Boolean), req.branchId, { session: creationSession });
+        if (noteKind === 'financial') {
+          data.items = await validateFinancialItems(data, invoice, { session: creationSession });
+        } else {
+          await lockSalesReturnLineage(req.body.items || [], req.branchId, creationSession);
+          data.items = await validateSalesReturnItems(data, invoice, { session: creationSession });
+          await assertWarehousesInBranch(data.items.map((item) => item.warehouse).filter(Boolean), req.branchId, { session: creationSession });
+        }
         applyTotals(data);
         data.returnNumber = await generateBranchNumber(req.branchId, 'salesReturn', data.returnDate || new Date(), { session: creationSession });
         if (data.adjustmentType === 'credit_note') {
@@ -411,10 +612,12 @@ router.patch('/:id/reverse', requirePermission('credit.note'), async (req, res) 
         throw routeError(403, 'Maker-checker violation: the Sales Return creator or approver cannot reverse it.');
       }
 
-      const order = await SalesOrder.findOne({ _id: current.salesOrder, branch: req.branchScope }).session(session);
-      if (!order) throw routeError(409, 'The source Sales Order is unavailable for return reversal.');
-      await lockSalesReturnLineage(current.items, req.branchId, session);
-      for (const item of current.items) {
+      // A financial (value-only) note moved no goods: only its money effects are undone.
+      const goodsMoved = current.noteKind !== 'financial';
+      const order = goodsMoved ? await SalesOrder.findOne({ _id: current.salesOrder, branch: req.branchScope }).session(session) : null;
+      if (goodsMoved && !order) throw routeError(409, 'The source Sales Order is unavailable for return reversal.');
+      if (goodsMoved) await lockSalesReturnLineage(current.items, req.branchId, session);
+      for (const item of (goodsMoved ? current.items : [])) {
         const quantity = Number(item.returnQty || 0);
         if (['resaleable', 'damaged'].includes(item.condition)) {
           const snapshot = stableUomSnapshot(item);
@@ -446,9 +649,10 @@ router.patch('/:id/reverse', requirePermission('credit.note'), async (req, res) 
           refreshSalesOrderLine(orderLine);
         }
       }
-      await order.save({ session });
+      if (order) await order.save({ session });
       if (current.adjustmentType === 'credit_note' && current.grandTotal > 0) {
-        await postSubledgerEntry({
+        // Retail notes were never posted to a dealer ledger, so there is nothing to reverse there.
+        if (current.dealer) await postSubledgerEntry({
           session,
           branch: req.branchScope,
           partyType: 'dealer',

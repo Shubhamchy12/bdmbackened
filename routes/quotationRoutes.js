@@ -51,6 +51,8 @@ import { resolveStockUom } from '../services/stockUomService.js';
 import { estimateFreight } from '../services/freightService.js';
 import { getFreightSettings, loadWeightForItems, saveFreightSettings } from '../services/freightSettings.js';
 import { estimateFreightFromLocation, isMapsLink, parseLocation, resolveShortLink } from '../utils/freightLocation.js';
+import { BASE_LOCATION_KEY, resolveAnyLocation, roadDistance } from '../utils/distanceLocation.js';
+import AppSetting from '../models/AppSetting.js';
 
 const router = Router();
 router.use(protect);
@@ -134,6 +136,11 @@ function editableBody(body = {}) {
   if (data.deliveryDistanceKm === null || data.deliveryDistanceKm === '' || !Number.isFinite(km) || km < 0) delete data.deliveryDistanceKm;
   else data.deliveryDistanceKm = km;
   if (!['road', 'straight_line_estimate'].includes(data.freightMethod)) delete data.freightMethod;
+  // Which optional prices the customer asked for (shown on screen and in the PDF).
+  if (data.priceDisplay !== undefined) {
+    const pd = data.priceDisplay && typeof data.priceDisplay === 'object' ? data.priceDisplay : {};
+    data.priceDisplay = { pcPrice: pd.pcPrice === true, sqftPrice: pd.sqftPrice === true };
+  }
   return data;
 }
 // A sales executive with no maximum set has no discount approved: 0 instead of "no limit".
@@ -491,10 +498,89 @@ async function mapWithConcurrency(values, concurrency, worker) {
   return results;
 }
 
+// POST /search-by-image (multipart field "image") -> products whose photo looks like it.
+// Uses the same local image model that indexes product photos when they are uploaded.
+// Only codes and scores come back; the quotation then adds them through the normal
+// product-browser lookup, so price and stock are worked out the usual way.
+const imageSearchUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, cb) => {
+    if (['image/jpeg', 'image/jpg', 'image/png', 'image/webp'].includes(file.mimetype)) cb(null, true);
+    else cb(new Error('Photo must be a JPG, PNG or WEBP image.'));
+  },
+}).single('image');
+let imageEmbeddingModule = null;
+const loadImageEmbedding = async () => {
+  if (!imageEmbeddingModule) imageEmbeddingModule = await import('../services/imageEmbedding.js');
+  return imageEmbeddingModule;
+};
+const IMAGE_MATCH_MIN = 0.35;   // below this the photos are not alike enough to suggest
+router.post('/search-by-image', requireAnyPermission('sales.order.create', 'quotation.management'), (req, res, next) => {
+  imageSearchUpload(req, res, (err) => {
+    if (!err) return next();
+    const message = err.code === 'LIMIT_FILE_SIZE' ? 'Photo is larger than 8 MB.' : err.message;
+    return res.status(400).json({ success: false, message });
+  });
+}, async (req, res) => {
+  try {
+    if (!req.file?.buffer?.length) {
+      return res.status(400).json({ success: false, message: 'Choose a photo to search with.' });
+    }
+    const candidates = await Product.find({ status: 'active', 'imageEmbedding.0': { $exists: true } })
+      .select('_id imageEmbedding')
+      .lean();
+    const indexed = candidates.length;
+    if (!indexed) {
+      return res.json({ success: true, data: [], indexed: 0, message: 'No product has a photo yet, so there is nothing to compare with. Upload product photos in Product Master first.' });
+    }
+    let embedding;
+    try {
+      const { generateEmbedding } = await loadImageEmbedding();
+      embedding = await generateEmbedding(req.file.buffer);
+    } catch (error) {
+      console.error('[quotation image search] could not read the photo:', error.message);
+      return res.status(422).json({ success: false, message: 'Could not read this photo. Try another picture.' });
+    }
+    const { findSimilarProducts } = await loadImageEmbedding();
+    const ranked = findSimilarProducts(
+      embedding,
+      candidates.map((p) => ({ id: String(p._id), embedding: p.imageEmbedding })),
+      12,
+    ).filter((row) => row.similarity >= IMAGE_MATCH_MIN);
+    const products = await Product.find({ _id: { $in: ranked.map((row) => row.id) } })
+      .select('_id productCode itemName images tileSize finish brand')
+      .populate('brand', 'name')
+      .lean();
+    const byId = new Map(products.map((p) => [String(p._id), p]));
+    const data = ranked
+      .map((row) => {
+        const p = byId.get(row.id);
+        if (!p) return null;
+        return {
+          _id: p._id,
+          productCode: p.productCode,
+          itemName: p.itemName,
+          image: p.images?.[0] || '',
+          tileSize: p.tileSize || '',
+          finish: p.finish || '',
+          brandName: p.brand?.name || '',
+          match: Math.round(row.similarity * 100),
+        };
+      })
+      .filter(Boolean);
+    return res.json({ success: true, data, indexed });
+  } catch (error) {
+    console.error('[quotation image search] failed:', error);
+    return res.status(500).json({ success: false, message: 'Image search failed.' });
+  }
+});
+
 router.get('/product-browser', requireAnyPermission('sales.order.create', 'quotation.management'), async (req, res) => {
   try {
     const {
       search, q, brand, category, subcategory, page = 1, limit = 50,
+      tileSize, finish, tileType, applicationArea, status: statusQuery,
       dealer: dealerQuery, dealerId: dealerIdQuery,
       dealerType: dealerTypeQuery, dealerTypeId: dealerTypeIdQuery,
       scope: requestedScope, quantity = 1, pricingDate, includeFilterOptions,
@@ -531,7 +617,17 @@ router.get('/product-browser', requireAnyPermission('sales.order.create', 'quota
       if (!dealerType) throw routeError(404, 'Dealer Type not found or inactive.');
     }
 
-    const filter = { status: 'active' };
+    // Status, as in Product Master: all / active / discontinued / hidden. Without the
+    // parameter only active products come back, so existing callers (add by code) are unchanged.
+    const STATUS_FILTERS = {
+      all: {},
+      active: { status: 'active' },
+      discontinued: { status: 'inactive' },
+      hidden: { onlineVisible: false },
+    };
+    const statusKey = statusQuery === undefined || statusQuery === '' ? 'active' : String(statusQuery);
+    if (!STATUS_FILTERS[statusKey]) throw routeError(422, 'status must be all, active, discontinued or hidden.');
+    const filter = { ...STATUS_FILTERS[statusKey] };
     const term = String(search || q || '').trim();
     if (term) {
       const regex = new RegExp(escapeRegex(term), 'i');
@@ -540,10 +636,17 @@ router.get('/product-browser', requireAnyPermission('sales.order.create', 'quota
     if (brand) filter.brand = brand;
     if (category) filter.category = category;
     if (subcategory) filter.subcategory = subcategory;
+    // Same attribute filters as Product Master (Tile Size, Finish, Tile Type, Application):
+    // a case-insensitive exact match on the saved value.
+    const exactText = (value) => new RegExp(`^${escapeRegex(String(value).trim().slice(0, 100))}$`, 'i');
+    if (tileSize) filter.tileSize = exactText(tileSize);
+    if (finish) filter.finish = exactText(finish);
+    if (tileType) filter.tileType = exactText(tileType);
+    if (applicationArea) filter.applicationArea = exactText(applicationArea);
 
     const [products, totalItems] = await Promise.all([
       Product.find(filter).sort({ itemName: 1, _id: 1 }).skip((p - 1) * l).limit(l)
-        .select('productCode itemName aliasName description hsnCode gst brand category subcategory tileSize thickness finish surface colour design grade collection tileType applicationArea unit inventoryBaseUom inventoryUomVersion uomConversions piecesPerBox sqftPerBox weightPerBox mrp retailRate dealerRate wholesaleRate distributorRate projectRate builderRate minimumSellingRate images isNewArrival isFeatured status')
+        .select('productCode itemName aliasName description hsnCode gst brand category subcategory tileSize thickness finish surface colour design grade collection tileType applicationArea unit inventoryBaseUom inventoryUomVersion uomConversions piecesPerBox sqftPerBox weightPerBox mrp purchaseRate retailRate dealerRate wholesaleRate distributorRate projectRate builderRate minimumSellingRate images isNewArrival isFeatured status onlineVisible')
         .populate('brand', 'name').populate('category', 'name brand').populate('subcategory', 'name category brand').lean(),
       Product.countDocuments(filter),
     ]);
@@ -561,12 +664,15 @@ router.get('/product-browser', requireAnyPermission('sales.order.create', 'quota
     ]) : [];
     const stockByProduct = new Map(stockRows.map((row) => [String(row._id), row]));
     const data = await mapWithConcurrency(products, 6, async (product) => {
-      const pricing = await resolvePricing({
+      // Only active products can be priced or quoted; others are listed (as in Product
+      // Master) but flagged so the browser shows them without letting them be picked.
+      const quotable = product.status === 'active';
+      const pricing = quotable ? await resolvePricing({
         branchId: req.branchScope, dealerId: scope === 'dealer' ? dealerId : undefined,
         dealerTypeId: scope === 'dealer_type' ? dealerTypeId : undefined,
         scope, product, quantity: qty, pricingDate: at,
         orderType: scope === 'walk_in' ? 'retail' : 'dealer',
-      });
+      }) : {};
       const baseStock = stockByProduct.get(String(product._id)) || {
         totalQty: 0, availableQty: 0, reservedQty: 0, quotedQty: 0, blockedQty: 0, damagedQty: 0,
       };
@@ -587,6 +693,7 @@ router.get('/product-browser', requireAnyPermission('sales.order.create', 'quota
       };
       return {
         ...product,
+        quotable,
         stockAvailable: stock.availableQty,
         stock: {
           ...stock,
@@ -618,10 +725,15 @@ router.get('/product-browser', requireAnyPermission('sales.order.create', 'quota
     const wantsFilterOptions = p === 1 && ['true', '1'].includes(String(includeFilterOptions).toLowerCase());
     let filterOptions;
     if (wantsFilterOptions) {
-      const [brands, nodes] = await Promise.all([
+      const [brands, nodes, sizes, finishes, tileTypes, applications] = await Promise.all([
         Brand.find({ status: 'active' }).sort({ name: 1 }).select('name').lean(),
         Category.find({ status: 'active' }).sort({ level: 1, sortOrder: 1, name: 1 }).lean(),
+        Product.distinct('tileSize', { status: 'active' }),
+        Product.distinct('finish', { status: 'active' }),
+        Product.distinct('tileType', { status: 'active' }),
+        Product.distinct('applicationArea', { status: 'active' }),
       ]);
+      const valuesOf = (list) => [...new Set(list.map((v) => String(v ?? '').trim()).filter(Boolean))].sort();
       // Mirrors /products/filter-options: the legacy `categories` / `subcategories` lists
       // keep a scalar `brand` and a `category` parent so the existing cascading selects
       // still resolve, while `departments` exposes the new top level. Rows written before
@@ -638,7 +750,35 @@ router.get('/product-browser', requireAnyPermission('sales.order.create', 'quota
         departments: nodes.filter((n) => levelOf(n) === 1).map(shape),
         categories: nodes.filter((n) => levelOf(n) === 2).map(shape),
         subcategories: nodes.filter((n) => levelOf(n) === 3).map(shape),
+        sizes: valuesOf(sizes),
+        finishes: valuesOf(finishes),
+        tileTypes: valuesOf(tileTypes),
+        applications: valuesOf(applications),
       };
+      // Product Master's cards and brand chips, for the current search and filters:
+      // the status counts ignore the status filter, the brand counts ignore the brand filter.
+      const { status: _status, onlineVisible: _visible, ...withoutStatus } = filter;
+      const { brand: _brand, ...withoutBrand } = filter;
+      const asIds = (match) => ({
+        ...match,
+        ...(match.category ? { category: new mongoose.Types.ObjectId(String(match.category)) } : {}),
+        ...(match.subcategory ? { subcategory: new mongoose.Types.ObjectId(String(match.subcategory)) } : {}),
+      });
+      const [total, active, discontinued, brandRows] = await Promise.all([
+        Product.countDocuments(withoutStatus),
+        Product.countDocuments({ ...withoutStatus, status: 'active' }),
+        Product.countDocuments({ ...withoutStatus, status: 'inactive' }),
+        Product.aggregate([
+          { $match: asIds(withoutBrand) },
+          { $group: { _id: '$brand', count: { $sum: 1 } } },
+          { $sort: { count: -1 } },
+        ]),
+      ]);
+      const brandName = new Map(brands.map((b) => [String(b._id), b.name]));
+      filterOptions.statusCounts = { all: total, active, discontinued };
+      filterOptions.brandCounts = brandRows
+        .filter((row) => row._id && brandName.has(String(row._id)))
+        .map((row) => ({ _id: row._id, name: brandName.get(String(row._id)), count: row.count }));
     }
     const totalPages = Math.ceil(totalItems / l);
     return res.json({
@@ -720,6 +860,83 @@ router.post('/resolve-location', requireAnyPermission('branch.master', 'quotatio
     return res.json({ success: true, data: { ok: true, ...point } });
   } catch (error) {
     return res.status(500).json({ success: false, message: 'Could not read the location.' });
+  }
+});
+
+// Store / base location: the place the business works from. Customer distances are measured
+// from here (not tied to freight). Saved once in AppSetting; owner / admin can change it.
+// Several store locations are allowed (e.g. two showrooms / godowns); every customer
+// distance is worked out from each one and the nearest is shown first.
+const MAX_STORES = 10;
+const validStore = (v) => v && v.lat !== null && v.lng !== null
+  && Number.isFinite(Number(v.lat)) && Number.isFinite(Number(v.lng));
+const readBaseLocations = async () => {
+  const doc = await AppSetting.findOne({ key: BASE_LOCATION_KEY }).lean();
+  const raw = Array.isArray(doc?.value) ? doc.value : (doc?.value ? [doc.value] : []);   // older single value
+  return raw.filter(validStore).slice(0, MAX_STORES)
+    .map((v) => ({ lat: Number(v.lat), lng: Number(v.lng), label: v.label || 'Store', link: v.link || '' }));
+};
+router.get('/base-location', requireAnyPermission('quotation.management', 'sales.order.create', 'lead.view', 'lead.app'), async (req, res) => {
+  try {
+    return res.json({ success: true, data: await readBaseLocations() });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Could not load the store locations.' });
+  }
+});
+// PUT /base-location { stores: [{ label, link }] } -> each link / "lat, lng" is read to a point.
+router.put('/base-location', requireAnyPermission('quotation.management', 'branch.master'), async (req, res) => {
+  try {
+    if (!['owner', 'super_admin', 'admin'].includes(req.user?.role)) {
+      return res.status(403).json({ success: false, message: 'Only an owner or admin can change the store locations.' });
+    }
+    const input = Array.isArray(req.body?.stores) ? req.body.stores : (req.body?.link ? [req.body] : null);
+    if (!input) return res.status(422).json({ success: false, message: 'Send the store locations as a list.' });
+    if (input.length > MAX_STORES) return res.status(422).json({ success: false, message: `At most ${MAX_STORES} store locations.` });
+    const stores = [];
+    for (const [index, entry] of input.entries()) {
+      const link = String(entry?.link ?? '').trim().slice(0, 1000);
+      const label = String(entry?.label ?? '').trim().slice(0, 80) || `Store ${index + 1}`;
+      if (!link) continue;
+      const point = await resolveAnyLocation(link);
+      if (!point) {
+        return res.status(422).json({ success: false, message: `${label}: location not found in this link. Open the place in Google Maps and copy the link, or type "lat, lng".` });
+      }
+      stores.push({ ...point, label, link });
+    }
+    await AppSetting.findOneAndUpdate({ key: BASE_LOCATION_KEY }, { $set: { value: stores, updatedBy: req.user._id } }, { upsert: true, new: true });
+    return res.json({ success: true, data: stores });
+  } catch (error) {
+    return res.status(500).json({ success: false, message: 'Could not save the store locations.' });
+  }
+});
+
+// POST /api/v1/quotations/distance { location }
+// KM from the store location to a pasted customer location (Google Maps link of any kind
+// or "LAT, LNG"). Answers 200 with ok:false and a message when something is missing.
+router.post('/distance', requireAnyPermission('quotation.management', 'sales.order.create', 'lead.view', 'lead.app'), async (req, res) => {
+  try {
+    const raw = String(req.body?.location ?? '').trim().slice(0, 1000);
+    if (!raw) return res.json({ success: true, data: { ok: false, code: 'location_missing', message: 'Paste the customer location.' } });
+    const point = await resolveAnyLocation(raw);
+    if (!point) return res.json({ success: true, data: { ok: false, code: 'location_unreadable', message: 'Location not found in this link. Open it in Google Maps and copy the full link or "lat, lng".' } });
+    let origins = await readBaseLocations();
+    if (!origins.length) {
+      const branch = await Branch.findById(req.branchId).select('name latitude longitude').lean();
+      if (branch && validStore({ lat: branch.latitude, lng: branch.longitude })) {
+        origins = [{ lat: Number(branch.latitude), lng: Number(branch.longitude), label: branch.name || 'Branch' }];
+      }
+    }
+    if (!origins.length) return res.json({ success: true, data: { ok: false, code: 'base_location_missing', ...point, message: 'Store location is not set yet. Ask the owner to set it.' } });
+    // Distance from every store; nearest first.
+    const distances = (await Promise.all(origins.map(async (origin) => {
+      const d = await roadDistance(origin, point);
+      return { from: origin.label, distanceKm: d.km, minutes: d.minutes, straightKm: d.straightKm, method: d.method };
+    }))).sort((a, b) => a.distanceKm - b.distanceKm);
+    const nearest = distances[0];
+    return res.json({ success: true, data: { ok: true, ...point, ...nearest, distances } });
+  } catch (error) {
+    console.error('[quotation] distance failed:', error.message);
+    return res.status(500).json({ success: false, message: 'Could not work out the distance.' });
   }
 });
 
@@ -1255,8 +1472,11 @@ router.post('/:id/convert', requirePermission('quotation.management'), requirePe
   const mode = req.body?.mode || 'full';
   const includePartialLines = req.body?.includePartialLines === true;
   const rawIdempotencyKey = String(req.get('Idempotency-Key') || '').trim();
-  if (!['full', 'available'].includes(mode)) {
-    return res.status(422).json({ success: false, message: 'mode must be "full" or "available".' });
+  // 'order' books the whole remaining quantity as a Sales Order even when stock is
+  // short: whatever is in stock is reserved now, the rest waits on the order as a
+  // backorder that the Sales Order raises a purchase requisition for.
+  if (!['full', 'available', 'order'].includes(mode)) {
+    return res.status(422).json({ success: false, message: 'mode must be "full", "available" or "order".' });
   }
   if (!rawIdempotencyKey || rawIdempotencyKey.length > 200) {
     return res.status(422).json({ success: false, message: 'A valid Idempotency-Key header is required.' });
@@ -1272,7 +1492,9 @@ router.post('/:id/convert', requirePermission('quotation.management'), requirePe
       ? `Conversion already created ${salesOrder.orderNumber}.`
       : mode === 'available'
         ? `Available stock converted to ${salesOrder.orderNumber}.`
-        : `Remaining quotation converted to ${salesOrder.orderNumber}.`,
+        : mode === 'order'
+          ? `Sales Order ${salesOrder.orderNumber} created.${salesOrder.reservationStatus === 'reserved' ? '' : ' Stock that is short is on backorder; raise a purchase requisition from the order.'}`
+          : `Remaining quotation converted to ${salesOrder.orderNumber}.`,
     data: { quotation: await quotationDto(quotation), salesOrder, conversion },
   });
   const findReplay = (session = null) => findConversionReplay({

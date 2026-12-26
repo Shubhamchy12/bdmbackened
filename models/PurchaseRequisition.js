@@ -44,7 +44,10 @@ const purchaseRequisitionSchema = new mongoose.Schema(
     warehouse:        { type: mongoose.Schema.Types.ObjectId, ref: 'Warehouse' },
     warehouseName:    { type: String },
     priority:         { type: String, enum: ['low', 'normal', 'high', 'urgent'], default: 'normal' },
-    source:           { type: String, enum: ['manual', 'reorder_suggestion'], default: 'manual' },
+    source:           { type: String, enum: ['manual', 'reorder_suggestion', 'sales_order'], default: 'manual' },
+    // Raised from a Sales Order for the quantity that is not in stock (back-to-back purchase).
+    salesOrder:       { type: mongoose.Schema.Types.ObjectId, ref: 'SalesOrder' },
+    salesOrderNumber: { type: String, default: '' },
     items:            [prItemSchema],
     remarks:          { type: String, default: '' },
     status:           { type: String, enum: ['draft', 'submitted', 'approved', 'rejected', 'po_created'], default: 'draft' },
@@ -60,6 +63,7 @@ const purchaseRequisitionSchema = new mongoose.Schema(
 purchaseRequisitionSchema.index({ branch: 1, prNumber: 1 }, { unique: true });
 purchaseRequisitionSchema.index({ branch: 1, status: 1 });
 purchaseRequisitionSchema.index({ branch: 1, requestDate: -1 });
+purchaseRequisitionSchema.index({ salesOrder: 1, status: 1 }, { partialFilterExpression: { salesOrder: { $type: 'objectId' } } });
 
 const PurchaseRequisition = mongoose.model('PurchaseRequisition', purchaseRequisitionSchema);
 export default PurchaseRequisition;

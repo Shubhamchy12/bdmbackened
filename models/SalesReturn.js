@@ -12,7 +12,8 @@ const returnItemSchema = new mongoose.Schema({
   productName: String,
   shade: { type: String, default: '' },
   batch: { type: String, default: '' },
-  returnQty: { type: Number, required: true, min: 0.0001 },
+  // Goods returned. 0 on a financial credit note (value-only, no goods move).
+  returnQty: { type: Number, required: true, min: 0 },
   unit: { type: String, default: 'Box' },
   baseQuantity: { type: Number, default: 0, min: 0 },
   baseUnit: { type: String, default: 'Box' },
@@ -44,10 +45,22 @@ const salesReturnSchema = new mongoose.Schema(
     invoiceNumber: String,
     complaint: { type: mongoose.Schema.Types.ObjectId, ref: 'Complaint', immutable: true },
 
-    // Dealer
-    dealer: { type: mongoose.Schema.Types.ObjectId, ref: 'Dealer', required: true },
+    // Dealer (empty for a retail / walk-in invoice; then customerName / customerPhone are set)
+    dealer: { type: mongoose.Schema.Types.ObjectId, ref: 'Dealer' },
     dealerName: String,
     dealerCode: String,
+    customerName: { type: String, trim: true },
+    customerPhone: { type: String, trim: true },
+
+    // goods_return: goods come back (stock + order counters move).
+    // financial: value-only credit note (rate difference, post-sale discount, excess charged…).
+    noteKind: { type: String, enum: ['goods_return', 'financial'], default: 'goods_return', immutable: true },
+    // GST reason printed on the note (Section 34).
+    noteReason: {
+      type: String,
+      enum: ['sales_return', 'price_difference', 'post_sale_discount', 'excess_charged', 'rate_correction', 'deficiency', 'other'],
+      default: 'sales_return',
+    },
 
     items: [returnItemSchema],
 

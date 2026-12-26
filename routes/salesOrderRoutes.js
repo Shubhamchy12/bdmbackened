@@ -11,6 +11,9 @@ import Delivery from '../models/Delivery.js';
 import PickList from '../models/PickList.js';
 import DispatchTrip from '../models/DispatchTrip.js';
 import ApprovalRequest from '../models/ApprovalRequest.js';
+import PurchaseRequisition from '../models/PurchaseRequisition.js';
+import Invoice from '../models/Invoice.js';
+import { buildRequisitionItems } from './purchaseRequisitionRoutes.js';
 import { deriveOrderPricing, addCreditApproval, staffDiscountLimitFor } from '../services/orderPricingService.js';
 import { getDealerCreditExposure } from '../services/dealerCreditService.js';
 import { resolvePricing } from '../services/pricingResolver.js';
@@ -993,6 +996,223 @@ router.patch('/:id/assign-transport', requirePermission('sales.order.create'), a
     });
   } catch (error) {
     return res.status(error.status || 500).json({ success: false, message: error.message });
+  }
+});
+
+// ── Order process: Quotation -> Sales Order -> stock / purchase -> pick -> dispatch -> invoice -> payment ──
+const OPEN_FOR_PURCHASE = ['confirmed', 'approved', 'processing', 'partial_dispatch'];
+
+// Per product: the quantity still to deliver that no stock is reserved for (backorder),
+// in the product's own unit, less what open requisitions for this order already ask for.
+async function salesOrderShortage(orderDoc) {
+  // Plain objects: spreading a mongoose sub-document would not copy its fields.
+  const order = typeof orderDoc?.toObject === 'function' ? orderDoc.toObject() : orderDoc;
+  const products = await Product.find({ _id: { $in: (order.items || []).map((line) => line.product?._id || line.product) } })
+    .select('unit itemName productCode').lean();
+  const productById = new Map(products.map((p) => [String(p._id), p]));
+  const byProduct = new Map();
+  for (const source of order.items || []) {
+    const line = refreshSalesOrderLine({ ...source });
+    const backorder = Number(line.backorderQuantity || 0);
+    if (!(backorder > QUANTITY_TOLERANCE)) continue;
+    const productId = String(source.product?._id || source.product);
+    const product = productById.get(productId);
+    if (!product) continue;
+    // Lines are normally in the product unit; a line in another unit is converted through its base unit.
+    let qty = backorder;
+    if (product.unit && source.unit && product.unit !== source.unit) {
+      if (source.baseUnit === product.unit) qty = backorder * Number(source.conversionFactor || 1);
+      else continue;
+    }
+    const entry = byProduct.get(productId) || {
+      product: productId, productName: source.productName || product.itemName, productCode: source.productCode || product.productCode,
+      unit: product.unit, warehouse: source.warehouse?._id || source.warehouse, shortage: 0,
+    };
+    entry.shortage = Math.round((entry.shortage + qty) * 1000) / 1000;
+    byProduct.set(productId, entry);
+  }
+  const requisitions = await PurchaseRequisition.find({ salesOrder: order._id, status: { $ne: 'rejected' } })
+    .select('prNumber status items.product items.requiredQty linkedPO createdAt')
+    .populate('linkedPO', 'poNumber status grandTotal')
+    .sort({ createdAt: 1 }).lean();
+  const requested = new Map();
+  requisitions.forEach((pr) => (pr.items || []).forEach((item) => {
+    const key = String(item.product);
+    requested.set(key, (requested.get(key) || 0) + Number(item.requiredQty || 0));
+  }));
+  const lines = [...byProduct.values()].map((entry) => {
+    const alreadyRequested = Math.round((requested.get(entry.product) || 0) * 1000) / 1000;
+    return { ...entry, requested: alreadyRequested, toRequest: Math.max(0, Math.round((entry.shortage - alreadyRequested) * 1000) / 1000) };
+  });
+  return { lines, requisitions };
+}
+
+// Per order line: how much of its backorder the stock now free in its exact bucket
+// (product + warehouse + shade + batch) can cover. Lines sharing a bucket share it.
+async function reservableByLine(order, session = null) {
+  const free = new Map();
+  const result = [];
+  for (const source of order.items || []) {
+    const line = refreshSalesOrderLine(typeof source.toObject === 'function' ? source.toObject() : { ...source });
+    const backorder = Number(line.backorderQuantity || 0);
+    if (!(backorder > QUANTITY_TOLERANCE) || !line.product || !line.warehouse) { result.push(0); continue; }
+    const key = [line.product?._id || line.product, line.warehouse?._id || line.warehouse, line.shade || '', line.batch || ''].map(String).join('|');
+    if (!free.has(key)) {
+      let query = Stock.findOne({
+        branch: order.branch, product: line.product?._id || line.product, warehouse: line.warehouse?._id || line.warehouse,
+        shade: line.shade || '', batch: line.batch || '',
+      }).select('availableQty');
+      if (session) query = query.session(session);
+      const stock = await query.lean();
+      free.set(key, Math.max(0, Number(stock?.availableQty || 0)));
+    }
+    const factor = Number(line.conversionFactor) > 0 ? Number(line.conversionFactor) : 1;
+    // Whole units only: half a box cannot be reserved.
+    const qty = Math.min(backorder, Math.floor((free.get(key) / factor) + 1e-9));
+    free.set(key, Math.max(0, free.get(key) - qty * factor));
+    result.push(qty > QUANTITY_TOLERANCE ? qty : 0);
+  }
+  return result;
+}
+
+async function findOrderForProcess(req) {
+  if (!mongoose.isValidObjectId(req.params.id)) throw validationError('Sales Order id is invalid.');
+  const branchIds = await authorizedOrderBranches(req);
+  return SalesOrder.findOne({
+    _id: req.params.id,
+    branch: branchIds.length === 1 ? branchIds[0] : { $in: branchIds },
+    ...salesOrderActorScope(req),
+  });
+}
+
+// GET /:id/process: where the order is in the flow, with the linked documents.
+router.get('/:id/process', requirePermission('sales.order.dashboard'), async (req, res) => {
+  try {
+    const order = await findOrderForProcess(req);
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
+    const [{ lines, requisitions }, reservable, pickLists, trips, invoice] = await Promise.all([
+      salesOrderShortage(order),
+      reservableByLine(order),
+      PickList.find({ salesOrder: order._id }).select('pickListNumber status createdAt').sort({ createdAt: 1 }).lean(),
+      DispatchTrip.find({ 'orders.salesOrder': order._id }).select('tripNumber status createdAt').sort({ createdAt: 1 }).lean()
+        .catch(() => []),
+      Invoice.findOne({ salesOrder: order._id, status: { $ne: 'cancelled' } })
+        .select('invoiceNumber invoiceDate status grandTotal paidAmount balanceAmount paymentStatus').lean(),
+    ]);
+    return res.json({
+      success: true,
+      data: {
+        canRaiseRequisition: OPEN_FOR_PURCHASE.includes(order.status),
+        // Backorder quantity that stock now in the warehouse can cover (after a GRN).
+        reservableQty: OPEN_FOR_PURCHASE.includes(order.status)
+          ? Math.round(reservable.reduce((sum, qty) => sum + qty, 0) * 1000) / 1000
+          : 0,
+        reservationStatus: order.reservationStatus,
+        shortage: lines,
+        requisitions,
+        pickLists,
+        dispatchTrips: trips,
+        invoice,
+      },
+    });
+  } catch (error) {
+    return res.status(error.status || 500).json({ success: false, message: error.message });
+  }
+});
+
+// POST /:id/shortage-requisition: a Purchase Requisition for what is short on this order.
+// It then follows the normal purchase flow (approve -> supplier quotations -> PO -> GRN),
+// where the supplier is chosen; nothing here skips that control.
+router.post('/:id/shortage-requisition', requirePermission('po.management'), async (req, res) => {
+  try {
+    const order = await findOrderForProcess(req);
+    if (!order) return res.status(404).json({ success: false, message: 'Order not found.' });
+    if (!OPEN_FOR_PURCHASE.includes(order.status)) {
+      return res.status(409).json({ success: false, message: `A ${String(order.status).replace(/_/g, ' ')} order cannot raise a purchase requisition. Confirm it first.` });
+    }
+    const { lines, requisitions } = await salesOrderShortage(order);
+    const toRequest = lines.filter((line) => line.toRequest > QUANTITY_TOLERANCE);
+    if (!toRequest.length) {
+      const last = requisitions[requisitions.length - 1];
+      return res.status(409).json({
+        success: false,
+        message: lines.length
+          ? `The shortage is already requested${last ? ` in ${last.prNumber}` : ''}.`
+          : 'Nothing is short: stock is reserved for every line.',
+      });
+    }
+    const warehouseId = toRequest.find((line) => line.warehouse)?.warehouse;
+    let warehouseRecord = null;
+    if (warehouseId) [warehouseRecord] = await assertWarehousesInBranch([warehouseId], order.branch);
+    const items = await buildRequisitionItems({
+      branchId: order.branch,
+      items: toRequest.map((line) => ({ product: line.product, requiredQty: line.toRequest, remarks: `For Sales Order ${order.orderNumber}` })),
+      warehouseRecord,
+      source: 'manual',
+    });
+    const prNumber = await generateBranchNumber(order.branch, 'purchaseRequisition', new Date());
+    const pr = await PurchaseRequisition.create({
+      prNumber,
+      branch: order.branch,
+      requestDate: new Date(),
+      requiredByDate: order.expectedDeliveryDate || undefined,
+      requestedBy: req.user._id,
+      requestedByName: req.user.name,
+      department: 'Sales',
+      warehouse: warehouseRecord?._id,
+      warehouseName: warehouseRecord?.name || '',
+      priority: order.deliveryPriority === 'urgent' || order.deliveryPriority === 'vip' ? 'urgent' : 'high',
+      source: 'sales_order',
+      salesOrder: order._id,
+      salesOrderNumber: order.orderNumber,
+      items,
+      remarks: `Shortage for Sales Order ${order.orderNumber}${order.customerName || order.dealerName ? ` (${order.customerName || order.dealerName})` : ''}`,
+      status: 'draft',
+      createdBy: req.user._id,
+    });
+    return res.status(201).json({ success: true, message: `Purchase requisition ${pr.prNumber} created for the shortage.`, data: pr });
+  } catch (error) {
+    return res.status(error.status || (['CastError', 'ValidationError'].includes(error.name) ? 422 : 500))
+      .json({ success: false, message: error.message });
+  }
+});
+
+// POST /:id/reserve-stock: once purchased stock is received (GRN), reserve it for this
+// order's backorder so it can be picked. Reserves only what is free in each line's bucket.
+router.post('/:id/reserve-stock', requireAnyPermission('sales.order.create', 'sales.order.approve', 'po.management'), async (req, res) => {
+  const session = await mongoose.startSession();
+  try {
+    const found = await findOrderForProcess(req);
+    if (!found) return res.status(404).json({ success: false, message: 'Order not found.' });
+    if (!OPEN_FOR_PURCHASE.includes(found.status)) {
+      return res.status(409).json({ success: false, message: `A ${String(found.status).replace(/_/g, ' ')} order cannot reserve stock.` });
+    }
+    let reservedNow = 0;
+    let order;
+    await session.withTransaction(async () => {
+      order = await SalesOrder.findById(found._id).session(session);
+      const extra = await reservableByLine(order, session);
+      reservedNow = extra.reduce((sum, qty) => sum + qty, 0);
+      if (!(reservedNow > QUANTITY_TOLERANCE)) return;
+      await reserveSalesOrderInventory(order, {
+        session,
+        actor: req.user._id,
+        reason: `Backorder reservation for ${order.orderNumber}`,
+        reserveUpTo: order.items.map((line, index) => Number(line.reservedQuantity || 0) + extra[index]),
+      });
+    });
+    if (!(reservedNow > QUANTITY_TOLERANCE)) {
+      return res.status(409).json({ success: false, message: 'No free stock has arrived for the short lines yet. Post the GRN first.' });
+    }
+    return res.json({
+      success: true,
+      message: `${Math.round(reservedNow * 1000) / 1000} reserved for ${order.orderNumber}.${order.reservationStatus === 'reserved' ? ' Every line is now in stock.' : ' Some quantity is still short.'}`,
+      data: { reservationStatus: order.reservationStatus, reservedNow },
+    });
+  } catch (error) {
+    return res.status(error.status || 500).json({ success: false, message: error.message });
+  } finally {
+    await session.endSession();
   }
 });
 

@@ -242,6 +242,15 @@ export const requireBranch = (req, res, next) => {
 /** Requests that must keep working while the header is on "All Branches". */
 const ALL_BRANCH_WRITE_EXEMPT = [
   '/auth/',
+  // Copies walk-in customers from accepted quotations into Customer Master, which has
+  // no branch column; with All Branches it reads every branch the user may see.
+  '/customers/sync-from-quotations',
+  // GSTR-9 filing dates are company-wide GST settings, not branch data.
+  '/sales-returns/gst-settings',
+  // Accounts WhatsApp group link for product enquiries: one global setting.
+  '/product-enquiries/settings',
+  // Store locations used for customer distance: one global setting.
+  '/quotations/base-location',
   '/notifications',
   '/presence',
   '/support-chat',

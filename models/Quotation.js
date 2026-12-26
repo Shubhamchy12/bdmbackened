@@ -245,6 +245,12 @@ const quotationSchema = new mongoose.Schema(
     splitPlanHash: { type: String, default: '' },
     remarks: { type: String, default: '' },
     termsAndConditions: { type: String, default: '' },
+    // Optional price breakdowns, shown on screen and in the PDF only when the customer
+    // asked for them: price per piece (Pc / Box) and price per sq.ft.
+    priceDisplay: {
+      pcPrice: { type: Boolean, default: false },
+      sqftPrice: { type: Boolean, default: false },
+    },
     // Public link to the PDF uploaded for WhatsApp sharing (uploads/quotations/).
     sharePdfUrl: { type: String, default: '' },
     sharePdfAt: { type: Date },

@@ -3,6 +3,8 @@ import Quotation from '../models/Quotation.js';
 import QuotationConversion from '../models/QuotationConversion.js';
 import SalesOrder from '../models/SalesOrder.js';
 import DealerOrderRequest from '../models/DealerOrderRequest.js';
+import Warehouse from '../models/Warehouse.js';
+import User from '../models/User.js';
 import { addCreditApproval } from './orderPricingService.js';
 import { getDealerCreditExposure } from './dealerCreditService.js';
 import { syncAutomaticApprovalRequest } from './approvalRequestService.js';
@@ -103,7 +105,10 @@ export async function convertQuotationCore({
   stampSourceRequest = true,
 }) {
   if (!session) throw conversionError(500, 'Quotation conversion requires an open transaction session.');
-  if (!['full', 'available'].includes(mode)) throw conversionError(422, 'mode must be "full" or "available".');
+  if (!['full', 'available', 'order'].includes(mode)) throw conversionError(422, 'mode must be "full", "available" or "order".');
+  // 'order' takes every remaining quantity, stock or not. 'full' and 'available'
+  // take only what the FIFO queue can cover right now.
+  const takesAll = mode === 'full' || mode === 'order';
   if (!sourceKey || !fingerprint) throw conversionError(500, 'Quotation conversion requires an idempotency scope.');
 
   const current = await Quotation.findOne({ _id: quotationId, branch: branchId, ...actorScope }).session(session).lean();
@@ -141,6 +146,9 @@ export async function convertQuotationCore({
   if (mode === 'available' && !stockReadiness.anyStockAvailable) {
     throw conversionError(409, 'No FIFO-allocated stock is currently available for this quotation.', 'INSUFFICIENT_STOCK', stockReadiness);
   }
+  if (mode === 'order' && stockReadiness.items.some(item => item.remainingQty > 0.0001 && item.status === 'unknown')) {
+    throw conversionError(409, 'A quotation line has an invalid unit snapshot. Re-save the quotation before creating the Sales Order.');
+  }
   const partialLines = stockReadiness.items.filter(item => item.status === 'partial' && item.allocatedQty > 0.0001);
   if (mode === 'available' && partialLines.length && !includePartialLines) {
     throw conversionError(
@@ -153,13 +161,24 @@ export async function convertQuotationCore({
 
   const selectedReadiness = stockReadiness.items.filter(item =>
     item.remainingQty > 0.0001
-    && (mode === 'full' ? item.status === 'available' : item.allocatedQty > 0.0001)
+    && (mode === 'order' ? true : mode === 'full' ? item.status === 'available' : item.allocatedQty > 0.0001)
   );
   if (!selectedReadiness.length) throw conversionError(409, 'No quotation quantity is currently convertible.');
+  const qtyOf = ready => (takesAll ? ready.remainingQty : ready.allocatedQty);
+  // A backordered line has no stock bucket yet. It is booked against the quoted
+  // warehouse, else the branch's first active warehouse, which is where the GRN
+  // for its purchase requisition will land.
+  let fallbackWarehouse = null;
+  if (mode === 'order' && selectedReadiness.some(ready => !ready.allocation?.warehouse && !current.items[ready.itemIndex].warehouse)) {
+    fallbackWarehouse = await Warehouse.findOne({ branch: branchId, status: 'active' })
+      .sort({ createdAt: 1 }).select('_id').session(session).lean();
+    if (!fallbackWarehouse) throw conversionError(409, 'This branch has no active warehouse to book the Sales Order against. Add one in Warehouse Master.');
+  }
+  const warehouseOf = ready => ready.allocation?.warehouse || current.items[ready.itemIndex].warehouse || fallbackWarehouse?._id;
   const selectedOriginalIndexes = new Map();
   const conversionItems = selectedReadiness.map((ready, childIndex) => {
     const source = current.items[ready.itemIndex];
-    const quantity = mode === 'full' ? ready.remainingQty : ready.allocatedQty;
+    const quantity = qtyOf(ready);
     const ratio = quantity / Number(source.quantity || 1);
     selectedOriginalIndexes.set(ready.itemIndex, childIndex);
     return {
@@ -170,14 +189,14 @@ export async function convertQuotationCore({
       boxes: quantity,
       pieces: Number(source.pieces || 0) > 0 ? Number(source.pieces) * ratio : undefined,
       sqft: Number(source.sqft || 0) > 0 ? Number(source.sqft) * ratio : undefined,
-      warehouse: ready.allocation?.warehouse,
+      warehouse: warehouseOf(ready),
       shade: ready.allocation?.shade || '',
       batch: ready.allocation?.batch || '',
     };
   });
   await assertWarehousesInBranch(conversionItems.map(item => item.warehouse), branchId, { session });
 
-  const selectedByIndex = new Map(selectedReadiness.map((ready) => [ready.itemIndex, mode === 'full' ? ready.remainingQty : ready.allocatedQty]));
+  const selectedByIndex = new Map(selectedReadiness.map((ready) => [ready.itemIndex, qtyOf(ready)]));
   const willBeFull = (current.items || []).every((item, index) =>
     Number(item.convertedQuantity || 0) + Number(selectedByIndex.get(index) || 0) >= Number(item.quantity || 0) - 0.0001
   );
@@ -194,7 +213,7 @@ export async function convertQuotationCore({
   const selectedWeight = selectedReadiness.reduce((sum, ready) => {
     const item = current.items[ready.itemIndex];
     const lineWeight = Math.max(Number(item.taxableAmount || 0), Number(item.totalAmount || 0), Number(item.quantity || 0));
-    const quantity = mode === 'full' ? ready.remainingQty : ready.allocatedQty;
+    const quantity = qtyOf(ready);
     return sum + lineWeight * quantity / Number(item.quantity || 1);
   }, 0);
   const charges = Object.fromEntries(chargeFields.map((field) => {
@@ -242,6 +261,13 @@ export async function convertQuotationCore({
     preserveBelowMinimum: true,
     creditExposure,
   });
+  // The order belongs to the sales executive who made the quotation, even when a
+  // manager converts it, so it shows on that executive's Sales Orders list.
+  let salesExecutive = actor.role === 'sales_executive' ? actor._id : undefined;
+  if (!salesExecutive && current.createdBy) {
+    const creator = await User.findById(current.createdBy).select('role').session(session).lean();
+    if (creator?.role === 'sales_executive') salesExecutive = creator._id;
+  }
   const now = new Date();
   const salesOrderId = new mongoose.Types.ObjectId();
   const soNumber = await generateBranchNumber(current.branch, 'salesOrder', now, { session });
@@ -281,11 +307,11 @@ export async function convertQuotationCore({
     sourceKey,
     requestFingerprint: fingerprint,
     remarks: (remarksNote
-      || `Converted ${mode === 'available' ? 'available stock' : 'remaining quantity'} from ${current.quotationNumber}. ${current.remarks || ''}`
+      || `${mode === 'order' ? 'Sales Order booked' : `Converted ${mode === 'available' ? 'available stock' : 'remaining quantity'}`} from ${current.quotationNumber}. ${current.remarks || ''}`
     ).trim(),
     tallySyncStatus: 'not_synced',
     ...approval,
-    salesExecutive: actor.role === 'sales_executive' ? actor._id : undefined,
+    salesExecutive,
     createdBy: actor._id,
   }], { session });
 
@@ -308,7 +334,14 @@ export async function convertQuotationCore({
 
   // Reserves only what the hold did not already cover; a fully held quotation
   // leaves nothing missing here, so this becomes a no-op.
-  await reserveSalesOrderInventory(salesOrder, { session, actor: actor._id, reason: 'Quotation conversion reservation' });
+  // In 'order' mode each line holds only what the FIFO queue gave this quotation
+  // (held stock included); the rest is backorder on the Sales Order.
+  await reserveSalesOrderInventory(salesOrder, {
+    session,
+    actor: actor._id,
+    reason: 'Quotation conversion reservation',
+    ...(mode === 'order' ? { reserveUpTo: selectedReadiness.map(ready => ready.allocatedQty) } : {}),
+  });
 
   const version = Number(current.conversionVersion || 0);
   const versionScope = version === 0
@@ -316,7 +349,7 @@ export async function convertQuotationCore({
     : { conversionVersion: version };
   const quantityIncrements = Object.fromEntries(selectedReadiness.map((ready) => [
     `items.${ready.itemIndex}.convertedQuantity`,
-    mode === 'full' ? ready.remainingQty : ready.allocatedQty,
+    qtyOf(ready),
   ]));
   const setFields = {
     conversionState: willBeFull ? 'full' : 'partial',
@@ -358,10 +391,10 @@ export async function convertQuotationCore({
     lines: selectedReadiness.map((ready) => ({
       quotationItem: current.items[ready.itemIndex]._id,
       product: current.items[ready.itemIndex].product,
-      quantity: mode === 'full' ? ready.remainingQty : ready.allocatedQty,
-      warehouse: ready.allocation.warehouse,
-      shade: ready.allocation.shade || '',
-      batch: ready.allocation.batch || '',
+      quantity: qtyOf(ready),
+      warehouse: warehouseOf(ready),
+      shade: ready.allocation?.shade || '',
+      batch: ready.allocation?.batch || '',
     })),
     createdBy: actor._id,
   }], { session });

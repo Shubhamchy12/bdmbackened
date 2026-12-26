@@ -39,6 +39,22 @@ const leadSchema = new mongoose.Schema(
     state: String,
     address: String,
     pinCode: String,
+    // A customer can have several sites (home, shop, new project ...). The main
+    // address above stays as is; these are the extra / named locations.
+    sites: {
+      type: [new mongoose.Schema({
+        label: { type: String, trim: true, maxlength: 60, default: '' },
+        address: { type: String, trim: true, maxlength: 400, default: '' },
+        city: { type: String, trim: true, maxlength: 80, default: '' },
+        pinCode: { type: String, trim: true, maxlength: 10, default: '' },
+        mapLink: { type: String, trim: true, maxlength: 500, default: '' },
+        contactName: { type: String, trim: true, maxlength: 80, default: '' },
+        contactPhone: { type: String, trim: true, maxlength: 20, default: '' },
+        notes: { type: String, trim: true, maxlength: 300, default: '' },
+      }, { _id: true, timestamps: true })],
+      default: [],
+      validate: { validator: (v) => !v || v.length <= 20, message: 'A lead can have at most 20 sites.' },
+    },
 
     // Legacy capture value retained for backward compatibility.
     customerType: {

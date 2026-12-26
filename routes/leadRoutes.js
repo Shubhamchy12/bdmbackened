@@ -32,7 +32,7 @@ const VISIT_TRANSITIONS = {
   no_show: [],
 };
 const CREATE_FIELDS = [
-  'name', 'phone', 'alternatePhone', 'email', 'businessName', 'city', 'state', 'address', 'pinCode',
+  'name', 'phone', 'alternatePhone', 'email', 'businessName', 'city', 'state', 'address', 'pinCode', 'sites',
   'customerType', 'leadSource', 'leadChannel', 'leadType', 'campaign', 'referredBy', 'interestedIn',
   'interestedProducts', 'estimatedArea', 'estimatedValue', 'projectType', 'priority', 'nextFollowupDate',
   'remarks', 'tags',
@@ -296,8 +296,11 @@ router.post('/', requirePermission('lead.create'), asyncRoute(async (req, res) =
   const assignOnCreate = !assignToSelf && !isDraft && req.body.assignOnCreate === true
     && req.body.assignedTo
     && userHasPermission(req.user, 'lead.assign');
+  // A sales executive's own new lead is theirs straight away: no assignment step.
+  // (Unlike assignToSelf this does not change their availability status.)
+  const ownByCreator = !assignToSelf && !isDraft && !assignOnCreate && req.user.role === 'sales_executive';
 
-  if (!assignToSelf && !isDraft && !assignOnCreate
+  if (!assignToSelf && !isDraft && !assignOnCreate && !ownByCreator
     && (req.body.assignmentStatus || req.body.assignmentHistory)) {
     return res.status(422).json({ success: false, message: 'Create-time assignment is not supported. Use assignToSelf, assignOnCreate, or create the lead first.' });
   }
@@ -316,6 +319,23 @@ router.post('/', requirePermission('lead.create'), asyncRoute(async (req, res) =
     data.assignedToName = req.user.name;
     data.assignmentStatus = 'accepted';
     data.status = 'contacted';
+    data.assignedAt = now;
+    data.acceptedAt = now;
+    data.assignmentVersion = 1;
+    data.assignmentHistory = [{
+      assignedTo: req.user._id,
+      assignedToName: req.user.name,
+      assignedBy: req.user._id,
+      assignedByName: req.user.name,
+      assignedAt: now,
+      response: 'accepted',
+      respondedAt: now,
+    }];
+  } else if (ownByCreator) {
+    data.assignedTo = req.user._id;
+    data.assignedToName = req.user.name;
+    data.assignmentStatus = 'accepted';
+    data.status = 'assigned';
     data.assignedAt = now;
     data.acceptedAt = now;
     data.assignmentVersion = 1;
@@ -374,7 +394,7 @@ router.post('/', requirePermission('lead.create'), asyncRoute(async (req, res) =
   }
 
   await appendLeadActivity({ branch: req.branchScope, lead, type: 'created',
-    summary: `Lead ${lead.leadNumber} created${assignToSelf ? ' and assigned to self' : assignOnCreate ? ` and assigned to ${data.assignedToName}` : isDraft ? ' as draft' : ''}`,
+    summary: `Lead ${lead.leadNumber} created${assignToSelf || ownByCreator ? ' and assigned to self' : assignOnCreate ? ` and assigned to ${data.assignedToName}` : isDraft ? ' as draft' : ''}`,
     actor: req.user });
 
   if (!isDraft) {
@@ -527,6 +547,39 @@ router.patch('/:id/decline', requirePermission('lead.respond'), asyncRoute(async
   const scope = await getLeadRecordPredicate(req, 'respond');
   const lead = await respondToAssignment({ leadId: req.params.id, scope, branchId: req.branchScope, actor: req.user, action: 'declined', reason: req.body.reason, expectedVersion: Number(req.body.expectedVersion) });
   res.json({ success: true, message: 'Lead declined for reassignment.', data: lead });
+}));
+
+// PUT /:id/sites { sites: [{ _id?, label, address, city, pinCode, mapLink, contactName, contactPhone, notes }] }
+// Replaces the lead's list of sites (a customer with several locations). Same access as a
+// follow-up: the assigned executive, or managers who can work the lead.
+const cleanSite = (site = {}) => {
+  const s = (v, max) => String(v ?? '').trim().slice(0, max);
+  const mapLink = s(site.mapLink, 500);
+  if (mapLink && !/^https?:\/\//i.test(mapLink)) {
+    throw Object.assign(new Error('Map link must start with http:// or https://'), { status: 422 });
+  }
+  const out = {
+    label: s(site.label, 60), address: s(site.address, 400), city: s(site.city, 80), pinCode: s(site.pinCode, 10),
+    mapLink, contactName: s(site.contactName, 80), contactPhone: s(site.contactPhone, 20), notes: s(site.notes, 300),
+  };
+  if (site._id && mongoose.isValidObjectId(site._id)) out._id = site._id;
+  return out;
+};
+router.put('/:id/sites', requireAnyPermission('lead.followup', 'lead.update'), asyncRoute(async (req, res) => {
+  const input = Array.isArray(req.body?.sites) ? req.body.sites : null;
+  if (!input) return res.status(422).json({ success: false, message: 'Send sites as a list.' });
+  if (input.length > 20) return res.status(422).json({ success: false, message: 'A lead can have at most 20 sites.' });
+  const sites = input.map(cleanSite).filter((site) => site.address || site.mapLink || site.label);
+  if (sites.some((site) => !site.address && !site.mapLink)) {
+    return res.status(422).json({ success: false, message: 'Every site needs an address or a map link.' });
+  }
+  const { lead } = await leadOr404(req, 'followup');
+  const before = (lead.sites || []).length;
+  lead.sites = sites;
+  await lead.save();
+  await appendLeadActivity({ branch: req.branchScope, lead, type: 'updated', summary: `Sites updated (${before} → ${sites.length})`, actor: req.user });
+  emitChange({ req, lead, action: 'updated' });
+  res.json({ success: true, message: 'Sites saved.', data: lead.sites });
 }));
 
 router.patch('/:id/followup', requirePermission('lead.followup'), asyncRoute(async (req, res) => {

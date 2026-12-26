@@ -73,7 +73,8 @@ export async function validateSalesReturnItems(data, invoice, options = {}) {
     });
   }
 
-  const activeFilter = { branch: data.branch, status: { $nin: ['cancelled', 'reversed'] }, ...(options.excludeId ? { _id: { $ne: options.excludeId } } : {}) };
+  // Financial (value-only) credit notes move no goods, so they never count as returned quantity.
+  const activeFilter = { branch: data.branch, status: { $nin: ['cancelled', 'reversed'] }, noteKind: { $ne: 'financial' }, ...(options.excludeId ? { _id: { $ne: options.excludeId } } : {}) };
   let invoiceQuery = SalesReturn.find({
     ...activeFilter,
     $or: [{ invoice: invoice._id }, { salesOrder: invoice.salesOrder, invoice: { $exists: false } }, { salesOrder: invoice.salesOrder, invoice: null }],
@@ -125,6 +126,66 @@ export async function validateSalesReturnItems(data, invoice, options = {}) {
   return normalizedItems;
 }
 
+export const FINANCIAL_REASONS = ['price_difference', 'post_sale_discount', 'excess_charged', 'rate_correction', 'deficiency', 'other'];
+
+/**
+ * Lines of a financial (value-only) credit note: each names an invoice line and the
+ * taxable value being reduced. GST is worked out at that line's rate. The total
+ * reduction on a line (earlier goods returns + earlier financial notes + this one)
+ * cannot exceed the line's taxable value on the invoice.
+ */
+export async function validateFinancialItems(data, invoice, options = {}) {
+  if (!Array.isArray(data.items) || data.items.length === 0) throw routeError(422, 'Add at least one invoice line with a credit amount.');
+  const invoiceLines = new Map((invoice.items || []).map((item) => [String(item._id), item]));
+  const requested = new Map();
+  const lines = [];
+  for (let index = 0; index < data.items.length; index += 1) {
+    const item = data.items[index];
+    const source = invoiceLines.get(String(item.invoiceItem || ''));
+    const taxable = roundMoney(Number(item.taxableAmount));
+    if (!source) throw routeError(422, `items[${index}] must be a line of the selected invoice.`);
+    if (!Number.isFinite(taxable) || taxable <= 0) throw routeError(422, `items[${index}] needs a credit (taxable) amount greater than zero.`);
+    const key = String(source._id);
+    if (requested.has(key)) throw routeError(422, 'The same invoice line is listed twice.');
+    requested.set(key, taxable);
+    const gstPercentage = Number(source.gstPercentage || 0);
+    const gstAmount = roundMoney((taxable * gstPercentage) / 100);
+    lines.push({
+      invoiceItem: source._id, salesOrderItem: source.salesOrderItem, returnContext: 'legacy_invoice',
+      product: source.product, productCode: source.productCode || '', productName: source.productName || '',
+      shade: source.shade || '', batch: source.batch || '', returnQty: 0, unit: source.unit || 'Box',
+      baseQuantity: 0, baseUnit: source.baseUnit || source.unit || 'Box', conversionFactor: Number(source.conversionFactor || 1),
+      uomVersion: Number(source.uomVersion || 1), rate: Number(source.rate || 0),
+      reason: 'other', reasonDetails: String(item.reasonDetails || '').trim(), condition: 'resaleable',
+      taxableAmount: taxable, gstPercentage, gstAmount, totalAmount: roundMoney(taxable + gstAmount),
+    });
+  }
+
+  // Value already taken off each line by other live notes (goods returns and financial notes).
+  let query = SalesReturn.find({
+    branch: data.branch,
+    invoice: invoice._id,
+    status: { $nin: ['cancelled', 'reversed'] },
+    ...(options.excludeId ? { _id: { $ne: options.excludeId } } : {}),
+  }).select('items').lean();
+  if (options.session) query = query.session(options.session);
+  const used = new Map();
+  for (const existing of await query) {
+    for (const item of existing.items || []) {
+      if (!item.invoiceItem) continue;
+      used.set(String(item.invoiceItem), roundMoney((used.get(String(item.invoiceItem)) || 0) + Number(item.taxableAmount || 0)));
+    }
+  }
+  for (const [key, taxable] of requested) {
+    const source = invoiceLines.get(key);
+    const room = roundMoney(Number(source.taxableAmount || 0) - (used.get(key) || 0));
+    if (taxable > room + 0.005) {
+      throw routeError(422, `Credit for ${source.productName || 'a line'} is more than its remaining invoice value (₹${Math.max(0, room)}).`);
+    }
+  }
+  return lines;
+}
+
 export function applySalesReturnTotals(data) {
   data.subtotal = roundMoney(data.items.reduce((sum, item) => sum + Number(item.taxableAmount || 0), 0));
   data.totalTax = roundMoney(data.items.reduce((sum, item) => sum + Number(item.gstAmount || 0), 0));
@@ -154,12 +215,34 @@ export async function approveSalesReturn({ current, branchId, approver, remarks 
     throw routeError(403, 'Maker-checker violation: the warehouse verifier cannot perform finance approval.');
   }
 
+  // Financial note: value only. No stock, no order counters; ledger + invoice balance.
+  if (current.noteKind === 'financial') {
+    const invoice = await Invoice.findOne({
+      _id: current.invoice,
+      branch: branchId,
+      dealer: current.dealer || null,
+      status: { $in: ACTIVE_INVOICE_STATUSES },
+      invoiceType: 'tax_invoice',
+    }).session(session).lean();
+    if (!invoice) throw routeError(409, 'The source tax invoice is no longer active.');
+    current.items = await validateFinancialItems(current.toObject(), invoice, { excludeId: current._id, session });
+    applySalesReturnTotals(current);
+    await postCreditNoteEffects({ current, branchId, approver, session });
+    current.status = postedStatus(current.adjustmentType);
+    current.approvedBy = approver;
+    current.approvalDate = new Date();
+    current.approvalRemarks = String(remarks || '').trim();
+    await current.save({ session });
+    return current;
+  }
+
+  // dealer null = retail / walk-in invoice; null also matches a missing dealer field.
   const [order, invoice] = await Promise.all([
-    SalesOrder.findOne({ _id: current.salesOrder, branch: branchId, dealer: current.dealer }).session(session),
+    SalesOrder.findOne({ _id: current.salesOrder, branch: branchId, dealer: current.dealer || null }).session(session),
     Invoice.findOne({
       _id: current.invoice,
       branch: branchId,
-      dealer: current.dealer,
+      dealer: current.dealer || null,
       status: { $in: ACTIVE_INVOICE_STATUSES },
       invoiceType: 'tax_invoice',
     }).session(session).lean(),
@@ -204,7 +287,20 @@ export async function approveSalesReturn({ current, branchId, approver, remarks 
     }
   }
   await order.save({ session });
-  if (current.adjustmentType === 'credit_note' && current.grandTotal > 0) {
+  await postCreditNoteEffects({ current, branchId, approver, session });
+  current.status = postedStatus(current.adjustmentType);
+  current.approvedBy = approver;
+  current.approvalDate = new Date();
+  current.approvalRemarks = String(remarks || '').trim();
+  await current.save({ session });
+  return current;
+}
+
+// Credit note money effects: dealer ledger credit (dealers only; retail customers have no
+// subledger) and the open balance of the original invoice.
+async function postCreditNoteEffects({ current, branchId, approver, session }) {
+  if (current.adjustmentType !== 'credit_note' || !(current.grandTotal > 0)) return;
+  if (current.dealer) {
     await postSubledgerEntry({
       session,
       branch: branchId,
@@ -215,20 +311,14 @@ export async function approveSalesReturn({ current, branchId, approver, remarks 
       postingKey: `sales-return:${current._id}:credit-note`,
       entryType: 'credit_note',
       entryDate: current.returnDate,
-      description: `Credit note for sales return ${current.returnNumber}`,
+      description: `${current.noteKind === 'financial' ? 'Credit note' : 'Credit note for sales return'} ${current.returnNumber}`,
       referenceNumber: current.creditNoteNumber || current.returnNumber,
       referenceModel: 'SalesReturn',
       referenceId: current._id,
       createdBy: approver,
     });
-    current.invoiceBalanceApplied = await applyCreditToSalesInvoice({ invoiceId: current.invoice, amount: current.grandTotal, session });
   }
-  current.status = postedStatus(current.adjustmentType);
-  current.approvedBy = approver;
-  current.approvalDate = new Date();
-  current.approvalRemarks = String(remarks || '').trim();
-  await current.save({ session });
-  return current;
+  current.invoiceBalanceApplied = await applyCreditToSalesInvoice({ invoiceId: current.invoice, amount: current.grandTotal, session });
 }
 
 const complaintReason = (category) => {

@@ -1,6 +1,10 @@
 import mongoose from 'mongoose';
 
-export const ENQUIRY_STATUSES = ['open', 'sent', 'closed'];
+// open -> answered (accounts replied with stock / price) -> closed.
+// 'sent' = accounts shared it on WhatsApp but has not replied in the app yet.
+export const ENQUIRY_STATUSES = ['open', 'sent', 'answered', 'closed'];
+export const REPLY_AVAILABILITY = ['in_stock', 'partial', 'out_of_stock', 'on_order', 'discontinued'];
+export const REPLY_PRICE_UNITS = ['box', 'sqft', 'piece', 'unit'];
 
 // A Sales Executive asks accounts to share a product's details (usually in a WhatsApp group).
 // productSnapshot is always built server-side from the Product document.
@@ -24,6 +28,9 @@ const productEnquirySchema = new mongoose.Schema(
     },
     quantity: { type: Number, min: 0, default: 0 }, // boxes
     sqft: { type: Number, min: 0, default: 0 },
+    // Box price on the quotation line when the enquiry was sent. Accounts' reply keeps
+    // this price and the asked quantity; accounts only answers availability and delivery date.
+    quotedPrice: { type: Number, min: 0, default: 0 },
     lead: { type: mongoose.Schema.Types.ObjectId, ref: 'Lead' },
     quotation: { type: mongoose.Schema.Types.ObjectId, ref: 'Quotation' },
     customerName: { type: String, trim: true, default: '' },
@@ -35,6 +42,20 @@ const productEnquirySchema = new mongoose.Schema(
     sentAt: Date,
     closedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
     closedAt: Date,
+    // Accounts' answer, shown to the sales executive.
+    reply: {
+      availability: { type: String, enum: REPLY_AVAILABILITY },
+      availableQty: { type: Number, min: 0 }, // boxes
+      price: { type: Number, min: 0 },
+      priceUnit: { type: String, enum: REPLY_PRICE_UNITS, default: 'box' },
+      deliveryDays: { type: Number, min: 0, max: 365 },    // older replies
+      deliveryDate: Date,                                   // date accounts can deliver by
+      note: { type: String, trim: true, maxlength: 500, default: '' },
+      repliedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+      repliedAt: Date,
+    },
+    // When the sales executive opened the reply (drives their "new reply" popup).
+    replySeenAt: Date,
   },
   { timestamps: true }
 );

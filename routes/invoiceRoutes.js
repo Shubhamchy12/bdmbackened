@@ -578,6 +578,12 @@ router.get('/:id', requirePermission('invoice'), async (req, res) => {
     const invoice = await Invoice.findOne({ _id: req.params.id, branch: req.branchScope })
       .populate('dealer', 'businessName dealerCode gstin address city state mobile')
       .populate('salesOrder', 'orderNumber orderDate')
+      // Seller details for the printed Tax Invoice (fallback when the invoice has none saved).
+      .populate({
+        path: 'branch',
+        select: 'branchCode name legalName city state stateCode pinCode address phone email gstin pan companies',
+        populate: { path: 'companies', select: 'legalName tradeName gstin pan state stateCode address city pinCode phone email isDefault status bankName bankAccountNumber bankIfsc bankBranch' },
+      })
       .populate('createdBy', 'name')
       .lean();
     if (!invoice) return res.status(404).json({ success: false, message: 'Invoice not found.' });

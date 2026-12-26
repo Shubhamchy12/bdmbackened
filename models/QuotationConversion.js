@@ -22,7 +22,7 @@ const quotationConversionSchema = new mongoose.Schema({
   salesOrder: { type: mongoose.Schema.Types.ObjectId, ref: 'SalesOrder', required: true },
   sourceKey: { type: String, required: true, trim: true },
   requestFingerprint: { type: String, required: true },
-  mode: { type: String, enum: ['full', 'available'], required: true },
+  mode: { type: String, enum: ['full', 'available', 'order'], required: true },
   sourceQuotationStatus: { type: String, enum: ['approved', 'accepted'], required: true },
   status: { type: String, enum: ['active', 'voided'], default: 'active' },
   includePartialLines: { type: Boolean, default: false },

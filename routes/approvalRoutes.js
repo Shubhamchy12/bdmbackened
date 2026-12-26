@@ -13,6 +13,7 @@ import PhysicalStockAudit from '../models/PhysicalStockAudit.js';
 import Complaint from '../models/Complaint.js';
 import Expense from '../models/Expense.js';
 import Leave from '../models/Leave.js';
+import ProductEnquiry from '../models/ProductEnquiry.js';
 import '../models/Employee.js';
 import '../models/User.js';
 import { protect, requireAnyPermission, userHasPermission } from '../middleware/auth.js';
@@ -241,10 +242,16 @@ router.get('/stats', readApprovalPermissions, async (req, res) => {
 // permission for it. Declared before /:id so "documents" is never read as an id.
 const DOCUMENT_SOURCES = [
   {
-    kind: 'quotation', label: 'Quotation', Model: Quotation, permissions: ['quotation.management', 'sales.order.approve'],
-    select: 'quotationNumber quotationDate status approvalStatus dealerName customerName customerPhone grandTotal createdBy createdAt',
+    // finance.management: finance collects quotation payments, so it sees quotations here (read-only).
+    kind: 'quotation', label: 'Quotation', Model: Quotation, permissions: ['quotation.management', 'sales.order.approve', 'finance.management'],
+    select: 'quotationNumber quotationDate validUntil status approvalStatus dealerName customerName customerPhone grandTotal receivedAmount createdBy createdAt',
     populate: ['createdBy', 'name'],
-    row: (d) => ({ number: d.quotationNumber, date: d.quotationDate || d.createdAt, party: d.dealerName || d.customerName, phone: d.customerPhone, amount: d.grandTotal, status: d.status, approvalStatus: d.approvalStatus, by: d.createdBy?.name }),
+    row: (d) => ({
+      number: d.quotationNumber, date: d.quotationDate || d.createdAt, party: d.dealerName || d.customerName, phone: d.customerPhone,
+      amount: d.grandTotal, status: d.status, approvalStatus: d.approvalStatus, by: d.createdBy?.name,
+      validUntil: d.validUntil, received: Number(d.receivedAmount || 0),
+      balance: Math.max(0, Math.round((Number(d.grandTotal || 0) - Number(d.receivedAmount || 0)) * 100) / 100),
+    }),
     pending: (d) => d.status === 'pending_approval' || d.approvalStatus === 'pending',
   },
   {
@@ -294,20 +301,55 @@ const DOCUMENT_SOURCES = [
     row: (d) => ({ number: d.employee?.empId || 'Leave', date: d.fromDate || d.createdAt, party: d.employee?.name, status: d.status, note: `${d.leaveType || ''} leave · ${d.reason || ''}` }),
     pending: (d) => d.status === 'Pending',
   },
+  {
+    // Product enquiries a sales executive sent to accounts, and accounts' reply.
+    kind: 'product_enquiry', label: 'Product Enquiry', Model: ProductEnquiry,
+    permissions: ['product.enquiry.create', 'quotation.management', 'product.enquiry.manage', 'finance.management'],
+    select: 'productSnapshot.name productSnapshot.code customerName quantity sqft status reply.availability reply.price reply.priceUnit requestedBy createdAt',
+    populate: ['requestedBy', 'name'],
+    own: (me) => ({ requestedBy: me }),
+    row: (d) => ({
+      number: d.productSnapshot?.code || 'Enquiry', date: d.createdAt, party: d.productSnapshot?.name, amount: d.reply?.price || undefined,
+      status: d.status, by: d.requestedBy?.name,
+      note: [d.customerName && `Customer: ${d.customerName}`, Number(d.quantity) > 0 && `${d.quantity} box`, d.reply?.availability && `Reply: ${String(d.reply.availability).replace(/_/g, ' ')}`].filter(Boolean).join(' · '),
+    }),
+    pending: (d) => d.status === 'open',
+  },
 ];
+// Sales executives see only their own documents in the All Documents view.
+const OWN_DOCUMENT_FILTERS = {
+  quotation: (me) => ({ createdBy: me }),
+  sales_order: (me) => ({ $or: [{ salesExecutive: me }, { createdBy: me }] }),
+  sales_return: (me) => ({ createdBy: me }),
+  complaint: (me) => ({ $or: [{ createdBy: me }, { assignedTo: me }] }),
+};
 
 router.get('/documents', async (req, res) => {
   try {
     const { kind, status, search } = req.query;
     const p = Math.max(1, Number.parseInt(req.query.page, 10) || 1);
     const l = Math.min(100, Math.max(1, Number.parseInt(req.query.limit, 10) || 20));
-    const allowed = DOCUMENT_SOURCES.filter((source) => source.permissions.some((perm) => userHasPermission(req.user, perm)));
+    const allowed = DOCUMENT_SOURCES
+      .filter((source) => source.permissions.some((perm) => userHasPermission(req.user, perm)))
+      // Sales executives: only kinds that can be narrowed to their own records.
+      .filter((source) => req.user?.role !== 'sales_executive' || source.own || OWN_DOCUMENT_FILTERS[source.kind]);
     if (!allowed.length) return res.status(403).json({ success: false, message: 'Access denied.' });
-    const sources = kind ? allowed.filter((source) => source.kind === kind) : allowed;
     const PER_SOURCE = 300;
 
-    const lists = await Promise.all(sources.map(async (source) => {
-      let query = source.Model.find({ branch: req.branchScope }).sort({ createdAt: -1 }).limit(PER_SOURCE).select(source.select);
+    // Every allowed source is read so the type chips keep their counts while one type is selected.
+    const isSe = req.user?.role === 'sales_executive';
+    const lists = await Promise.all(allowed.map(async (source) => {
+      // A sales executive sees only their own records; kinds with no owner field are skipped.
+      let own = {};
+      if (isSe) {
+        const ownFilter = source.own || OWN_DOCUMENT_FILTERS[source.kind];
+        if (!ownFilter) return [];
+        own = ownFilter(req.user._id);
+      } else if (source.kind === 'product_enquiry'
+        && !['product.enquiry.manage', 'finance.management'].some((perm) => userHasPermission(req.user, perm))) {
+        own = source.own(req.user._id);
+      }
+      let query = source.Model.find({ branch: req.branchScope, ...own }).sort({ createdAt: -1 }).limit(PER_SOURCE).select(source.select);
       if (source.populate) query = query.populate(source.populate[0], source.populate[1]);
       const docs = await query.lean().catch(() => []);
       return docs.map((doc) => ({
@@ -322,7 +364,8 @@ router.get('/documents', async (req, res) => {
 
     let rows = lists.flat();
     const counts = Object.fromEntries(allowed.map((source) => [source.kind, 0]));
-    lists.flat().forEach((row) => { counts[row.kind] = (counts[row.kind] || 0) + 1; });
+    rows.forEach((row) => { counts[row.kind] = (counts[row.kind] || 0) + 1; });
+    if (kind) rows = rows.filter((row) => row.kind === kind);
     if (status === 'pending') rows = rows.filter((row) => row.needsApproval);
     else if (status) rows = rows.filter((row) => String(row.status || '').toLowerCase() === String(status).toLowerCase());
     if (search) {

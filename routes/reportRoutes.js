@@ -1,5 +1,7 @@
 import { Router } from 'express';
 import SalesOrder from '../models/SalesOrder.js';
+import Quotation from '../models/Quotation.js';
+import Customer from '../models/Customer.js';
 import SalesReturn from '../models/SalesReturn.js';
 import PurchaseOrder from '../models/PurchaseOrder.js';
 import GRN from '../models/GRN.js';
@@ -39,6 +41,131 @@ const dateFilter = (from, to, field = 'createdAt') => {
 // ═══════════════════════════════════════════════════════
 // Side-by-side KPIs for several companies (owners and super admins).
 router.get('/dashboard/companies', requirePermission('dashboard.view'), getCompanyComparison);
+
+// GET /reports/dashboard/se: the signed-in sales executive's own numbers for the
+// dashboard strip. Quotations = ones they created; orders = salesExecutive or createdBy
+// them; collection = receipts against their quotations plus payments they collected.
+// "Today" is the Indian calendar day (IST).
+const istDayStart = (now = new Date()) => {
+  const IST = 330 * 60 * 1000;
+  const local = new Date(now.getTime() + IST);
+  local.setUTCHours(0, 0, 0, 0);
+  return new Date(local.getTime() - IST);
+};
+const PENDING_QUOTATION = ['draft', 'pending_approval', 'approved', 'sent', 'pending_stock'];
+const PENDING_ORDER = ['draft', 'confirmed', 'approved', 'processing', 'partial_dispatch'];
+// GET /reports/dashboard/se/customers: the sales executive's customers. Built from the
+// quotations they created (grouped by mobile) plus Customer Master rows assigned to them,
+// with totals: quotations, accepted value, received, balance, last quotation.
+router.get('/dashboard/se/customers', requirePermission('dashboard.view'), async (req, res) => {
+  try {
+    const me = req.user._id;
+    const last10 = (v) => String(v || '').replace(/\D/g, '').slice(-10);
+    const quotes = await Quotation.find({ branch: req.branchScope, createdBy: me })
+      .select('quotationNumber quotationDate status customerName customerPhone customerAddress dealerName customerType grandTotal receivedAmount')
+      .sort({ quotationDate: -1 }).limit(2000).lean();
+    const byMobile = new Map();
+    for (const q of quotes) {
+      const mobile = last10(q.customerPhone);
+      const key = mobile.length === 10 ? mobile : `name:${String(q.customerName || q.dealerName || '').toLowerCase()}`;
+      const row = byMobile.get(key) || {
+        mobile: mobile.length === 10 ? mobile : '', name: q.customerName || q.dealerName || '', address: q.customerAddress || '',
+        customerType: q.customerType || '', quotations: 0, pending: 0, accepted: 0, quotedValue: 0, acceptedValue: 0, received: 0,
+        lastQuotation: null, lastQuotationDate: null, lastStatus: '',
+      };
+      row.quotations += 1;
+      row.quotedValue += Number(q.grandTotal || 0);
+      if (PENDING_QUOTATION.includes(q.status)) row.pending += 1;
+      if (['accepted', 'converted'].includes(q.status)) {
+        row.accepted += 1;
+        row.acceptedValue += Number(q.grandTotal || 0);
+        row.received += Number(q.receivedAmount || 0);
+      }
+      if (!row.lastQuotationDate) { row.lastQuotation = q.quotationNumber; row.lastQuotationDate = q.quotationDate; row.lastStatus = q.status; }
+      byMobile.set(key, row);
+    }
+    // Customer Master: code / city for the same mobiles, and assigned customers with no quotation yet.
+    const mobiles = [...byMobile.values()].map((r) => r.mobile).filter(Boolean);
+    const masters = await Customer.find({
+      $or: [
+        { assignedSalesExecutive: me },
+        ...(mobiles.length ? [{ contactNumber: { $in: mobiles.flatMap((m) => [m, `+91${m}`, `91${m}`, `0${m}`, `+91 ${m}`]) } }] : []),
+      ],
+    }).select('customerCode name contactNumber city status assignedSalesExecutive').limit(2000).lean();
+    for (const c of masters) {
+      const mobile = last10(c.contactNumber);
+      const row = byMobile.get(mobile);
+      if (row) { row.customerCode = c.customerCode || ''; row.city = c.city || ''; row.customerId = c._id; continue; }
+      if (String(c.assignedSalesExecutive || '') !== String(me)) continue;
+      byMobile.set(mobile || `id:${c._id}`, {
+        mobile, name: c.name, customerCode: c.customerCode || '', city: c.city || '', customerId: c._id, address: '',
+        quotations: 0, pending: 0, accepted: 0, quotedValue: 0, acceptedValue: 0, received: 0, lastQuotation: null, lastQuotationDate: null, lastStatus: '',
+      });
+    }
+    const rows = [...byMobile.values()].map((r) => ({
+      ...r,
+      quotedValue: round2(r.quotedValue),
+      acceptedValue: round2(r.acceptedValue),
+      received: round2(r.received),
+      balance: round2(Math.max(0, r.acceptedValue - r.received)),
+    })).sort((a, b) => new Date(b.lastQuotationDate || 0) - new Date(a.lastQuotationDate || 0));
+    res.json({ success: true, data: rows });
+  } catch (error) {
+    console.error('[report] se customers failed:', error.message);
+    res.status(500).json({ success: false, message: 'Could not load your customers.' });
+  }
+});
+
+router.get('/dashboard/se', requirePermission('dashboard.view'), async (req, res) => {
+  try {
+    const me = req.user._id;
+    const branch = req.branchScope;
+    const today = istDayStart();
+    const monthStart = (() => { const d = new Date(today.getTime() + 330 * 60000); d.setUTCDate(1); return new Date(d.getTime() - 330 * 60000); })();
+    const sum = (field) => ({ $sum: { $ifNull: [field, 0] } });
+    const one = async (Model, match, extra = {}) => (await Model.aggregate([{ $match: match }, { $group: { _id: null, count: { $sum: 1 }, value: sum('$grandTotal'), ...extra } }]))[0] || {};
+    const myOrders = { branch, status: { $ne: 'cancelled' }, $or: [{ salesExecutive: me }, { createdBy: me }] };
+    const myQuotes = { branch, createdBy: me };
+
+    const [qToday, qPending, qAcceptedDue, soAll, soMonth, soToday, soPending, myQuoteIds, payToday] = await Promise.all([
+      one(Quotation, { ...myQuotes, quotationDate: { $gte: today } }),
+      one(Quotation, { ...myQuotes, status: { $in: PENDING_QUOTATION } }),
+      one(Quotation, { ...myQuotes, status: 'accepted' }, { received: sum('$receivedAmount') }),
+      one(SalesOrder, myOrders),
+      one(SalesOrder, { ...myOrders, orderDate: { $gte: monthStart } }),
+      one(SalesOrder, { ...myOrders, orderDate: { $gte: today } }),
+      one(SalesOrder, { ...myOrders, status: { $in: PENDING_ORDER } }, { balance: sum('$balanceAmount') }),
+      Quotation.find(myQuotes).distinct('_id'),
+      Payment.aggregate([
+        { $match: { branch, paymentType: 'dealer_receipt', status: { $in: ['confirmed', 'pending'] }, paymentDate: { $gte: today }, $or: [{ collectedBy: me }, { createdBy: me }] } },
+        { $group: { _id: null, count: { $sum: 1 }, value: sum('$amount') } },
+      ]),
+    ]);
+    const [vToday] = await Voucher.aggregate([
+      { $match: { branch, voucherType: 'receipt', status: 'posted', quotation: { $in: myQuoteIds }, voucherDate: { $gte: today } } },
+      { $group: { _id: null, count: { $sum: 1 }, value: sum('$totalAmount') } },
+    ]);
+    const quoteDue = Math.max(0, (qAcceptedDue.value || 0) - (qAcceptedDue.received || 0));
+    res.json({
+      success: true,
+      data: {
+        todayQuotations: { count: qToday.count || 0, value: round2(qToday.value) },
+        pendingQuotations: { count: qPending.count || 0, value: round2(qPending.value) },
+        salesOrders: { count: soAll.count || 0, value: round2(soAll.value), monthCount: soMonth.count || 0, monthValue: round2(soMonth.value) },
+        todaySales: { count: soToday.count || 0, value: round2(soToday.value) },
+        pendingSales: { count: soPending.count || 0, value: round2(soPending.value) },
+        todayCollection: {
+          count: (payToday[0]?.count || 0) + (vToday?.count || 0),
+          value: round2((payToday[0]?.value || 0) + (vToday?.value || 0)),
+        },
+        pendingCollection: round2(quoteDue + (soPending.balance || 0)),
+      },
+    });
+  } catch (error) {
+    console.error('[report] se dashboard failed:', error.message);
+    res.status(500).json({ success: false, message: 'Could not load your dashboard numbers.' });
+  }
+});
 router.get('/dashboard', requirePermission('dashboard.view'), async (req, res) => {
   try {
     return await getDashboardReport(req, res);

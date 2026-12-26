@@ -1,9 +1,11 @@
 import { Router } from 'express';
 import mongoose from 'mongoose';
-import ProductEnquiry, { ENQUIRY_STATUSES } from '../models/ProductEnquiry.js';
+import ProductEnquiry, { ENQUIRY_STATUSES, REPLY_AVAILABILITY, REPLY_PRICE_UNITS } from '../models/ProductEnquiry.js';
+import Stock from '../models/Stock.js';
 import Product from '../models/Product.js';
 import User from '../models/User.js';
-import { protect, requirePermission, requireAnyPermission } from '../middleware/auth.js';
+import AppSetting from '../models/AppSetting.js';
+import { protect, requireAnyPermission } from '../middleware/auth.js';
 import { requireBranch, branchFilter } from '../utils/branchScope.js';
 import createNotificationEvent from '../services/notificationService.js';
 import { findFinanceUsers } from '../services/cashHandoverService.js';
@@ -25,6 +27,9 @@ router.use(requireBranch);
 
 const DUPLICATE_WINDOW_MS = 30 * 60 * 1000;
 const MANAGE = ['product.enquiry.manage', 'finance.management'];
+// Enquiries are sent from a quotation, so anyone who can build quotations may send one.
+// Users saved with a custom permission list before product.enquiry.create existed lack it.
+const CREATE = ['product.enquiry.create', 'quotation.management'];
 
 const fail = (status, message) => Object.assign(new Error(message), { status });
 const sendError = (res, error) => {
@@ -83,10 +88,32 @@ const buildSnapshot = (req, product) => ({
 const populateView = (q) => q
   .populate('requestedBy', 'name email phone')
   .populate('sentBy', 'name')
-  .populate('closedBy', 'name');
+  .populate('closedBy', 'name')
+  .populate('reply.repliedBy', 'name');
+
+// Accounts' reply, checked field by field. Returns the reply object or throws 422.
+// Accounts answers availability, a delivery date and a note. Price and quantity are
+// not accounts' to change: any price / availableQty / priceUnit sent is ignored, and
+// the reply carries the quotation's price and the asked quantity (set by the route).
+const REPLY_CHOICES = REPLY_AVAILABILITY.filter((value) => value !== 'partial'); // partial needs a different qty
+export const validateReply = (body = {}) => {
+  const availability = String(body.availability || '');
+  if (!REPLY_CHOICES.includes(availability)) throw fail(422, 'Choose whether the product is available.');
+  const reply = { availability, note: String(body.note || '').trim().slice(0, 500) };
+  if (body.deliveryDate !== undefined && body.deliveryDate !== null && body.deliveryDate !== '') {
+    const date = new Date(body.deliveryDate);
+    if (Number.isNaN(date.getTime())) throw fail(422, 'Delivery date is not a valid date.');
+    const today = new Date(); today.setHours(0, 0, 0, 0);
+    const latest = new Date(today); latest.setFullYear(latest.getFullYear() + 1);
+    if (date < today) throw fail(422, 'Delivery date cannot be in the past.');
+    if (date > latest) throw fail(422, 'Delivery date must be within one year.');
+    reply.deliveryDate = date;
+  }
+  return reply;
+};
 
 // POST /
-router.post('/', requirePermission('product.enquiry.create'), async (req, res) => {
+router.post('/', requireAnyPermission(...CREATE), async (req, res) => {
   try {
     const body = req.body || {};
     const productId = parseId(body.productId, 'product');
@@ -115,6 +142,7 @@ router.post('/', requirePermission('product.enquiry.create'), async (req, res) =
       productSnapshot: buildSnapshot(req, product),
       quantity: num(body.quantity),
       sqft: num(body.sqft),
+      quotedPrice: num(body.quotedPrice),
       lead,
       quotation,
       customerName,
@@ -154,7 +182,7 @@ router.post('/', requirePermission('product.enquiry.create'), async (req, res) =
 });
 
 // GET /mine
-router.get('/mine', requirePermission('product.enquiry.create'), async (req, res) => {
+router.get('/mine', requireAnyPermission(...CREATE), async (req, res) => {
   try {
     const rows = await populateView(ProductEnquiry.find({ requestedBy: req.user._id })
       .sort({ createdAt: -1 }).limit(100)).lean();
@@ -204,18 +232,123 @@ const transition = (status) => async (req, res) => {
   try {
     const id = parseId(req.params.id);
     const now = new Date();
-    const update = status === 'sent'
-      ? { status, sentBy: req.user._id, sentAt: now }
-      : { status, closedBy: req.user._id, closedAt: now };
-    const doc = await ProductEnquiry.findOneAndUpdate(
-      branchFilter(req, { _id: id, status: status === 'sent' ? { $in: ['open', 'sent'] } : { $ne: 'closed' } }),
-      { $set: update },
-      { new: true },
-    );
+    let doc;
+    if (status === 'sent') {
+      // Shared on WhatsApp. An answered enquiry keeps its 'answered' status; only the
+      // sent stamp is recorded.
+      doc = await ProductEnquiry.findOneAndUpdate(
+        branchFilter(req, { _id: id, status: { $in: ['open', 'sent'] } }),
+        { $set: { status: 'sent', sentBy: req.user._id, sentAt: now } },
+        { new: true },
+      ) || await ProductEnquiry.findOneAndUpdate(
+        branchFilter(req, { _id: id, status: 'answered' }),
+        { $set: { sentBy: req.user._id, sentAt: now } },
+        { new: true },
+      );
+    } else {
+      doc = await ProductEnquiry.findOneAndUpdate(
+        branchFilter(req, { _id: id, status: { $ne: 'closed' } }),
+        { $set: { status, closedBy: req.user._id, closedAt: now } },
+        { new: true },
+      );
+    }
     if (!doc) throw fail(404, 'Enquiry not found or already closed.');
     res.json({ success: true, data: await populateView(ProductEnquiry.findById(doc._id)).lean() });
   } catch (error) { sendError(res, error); }
 };
+
+// GET/PUT /settings { whatsappGroupLink }: the accounts WhatsApp group the enquiry popup opens.
+// Declared before /:id routes. Stored globally (AppSetting), not per branch.
+const GROUP_LINK_KEY = 'product_enquiry_whatsapp_group';
+const GROUP_LINK_RE = /^https:\/\/chat\.whatsapp\.com\/[A-Za-z0-9]{10,40}$/;
+router.get('/settings', requireAnyPermission(...MANAGE), async (req, res) => {
+  try {
+    const doc = await AppSetting.findOne({ key: GROUP_LINK_KEY }).lean();
+    res.json({ success: true, data: { whatsappGroupLink: doc?.value?.whatsappGroupLink || '' } });
+  } catch (error) { sendError(res, error); }
+});
+router.put('/settings', requireAnyPermission(...MANAGE), async (req, res) => {
+  try {
+    const link = String(req.body?.whatsappGroupLink || '').trim().replace(/[?#].*$/, '');
+    if (link && !GROUP_LINK_RE.test(link)) throw fail(422, 'Paste the group invite link, e.g. https://chat.whatsapp.com/AbCdEf123456');
+    await AppSetting.findOneAndUpdate(
+      { key: GROUP_LINK_KEY },
+      { $set: { value: { whatsappGroupLink: link }, updatedBy: req.user._id } },
+      { upsert: true, new: true, setDefaultsOnInsert: true },
+    );
+    res.json({ success: true, data: { whatsappGroupLink: link } });
+  } catch (error) { sendError(res, error); }
+});
+
+// GET /:id/hint: what the system knows, to help accounts answer (stock in this
+// enquiry's branch, MRP). Accounts still decides what to reply.
+router.get('/:id/hint', requireAnyPermission(...MANAGE), async (req, res) => {
+  try {
+    const enquiry = await ProductEnquiry.findOne(branchFilter(req, { _id: parseId(req.params.id) }))
+      .select('product branch productSnapshot').lean();
+    if (!enquiry) throw fail(404, 'Enquiry not found.');
+    const [stock] = await Stock.aggregate([
+      { $match: { product: enquiry.product, branch: enquiry.branch } },
+      { $group: { _id: null, available: { $sum: '$availableQty' }, total: { $sum: '$totalQty' }, rows: { $sum: 1 } } },
+    ]);
+    const product = await Product.findById(enquiry.product).select('mrp unit').lean();
+    res.json({
+      success: true,
+      data: {
+        stockAvailable: Math.round((stock?.available || 0) * 100) / 100,
+        stockTotal: Math.round((stock?.total || 0) * 100) / 100,
+        stockRows: stock?.rows || 0,
+        mrp: Number(product?.mrp) || Number(enquiry.productSnapshot?.mrp) || 0,
+        unit: product?.unit || enquiry.productSnapshot?.unit || '',
+        productFound: Boolean(product),
+      },
+    });
+  } catch (error) { sendError(res, error); }
+});
+
+// PATCH /:id/reply { availability, availableQty?, price?, priceUnit?, deliveryDays?, note? }
+// Accounts answers the enquiry; the sales executive gets a notification and a popup.
+router.patch('/:id/reply', requireAnyPermission(...MANAGE), async (req, res) => {
+  try {
+    const id = parseId(req.params.id);
+    const answer = validateReply(req.body);
+    const existing = await ProductEnquiry.findOne(branchFilter(req, { _id: id, status: { $ne: 'closed' } }))
+      .select('quantity quotedPrice productSnapshot.mrp').lean();
+    if (!existing) throw fail(404, 'Enquiry not found or already closed.');
+    // Price and quantity stay as the sales executive quoted them.
+    const price = Number(existing.quotedPrice) || Number(existing.productSnapshot?.mrp) || 0;
+    const reply = {
+      ...answer,
+      ...(price > 0 ? { price } : {}),
+      priceUnit: 'box',
+      ...(answer.availability === 'in_stock' && Number(existing.quantity) > 0 ? { availableQty: Number(existing.quantity) } : {}),
+      repliedBy: req.user._id,
+      repliedAt: new Date(),
+    };
+    const doc = await ProductEnquiry.findOneAndUpdate(
+      branchFilter(req, { _id: id, status: { $ne: 'closed' } }),
+      { $set: { reply, status: 'answered' }, $unset: { replySeenAt: 1 } },
+      { new: true },
+    );
+    if (!doc) throw fail(404, 'Enquiry not found or already closed.');
+    // No notification or popup for the sales executive: the reply shows on the quotation
+    // line next to the Enquiry button (and in My Enquiries).
+    res.json({ success: true, message: 'Reply sent to the sales executive', data: await populateView(ProductEnquiry.findById(doc._id)).lean() });
+  } catch (error) { sendError(res, error); }
+});
+
+// PATCH /:id/seen: the sales executive has read the reply (own enquiries only).
+router.patch('/:id/seen', requireAnyPermission(...CREATE), async (req, res) => {
+  try {
+    const doc = await ProductEnquiry.findOneAndUpdate(
+      { _id: parseId(req.params.id), requestedBy: req.user._id, 'reply.repliedAt': { $exists: true } },
+      { $set: { replySeenAt: new Date() } },
+      { new: true },
+    ).select('_id replySeenAt').lean();
+    if (!doc) throw fail(404, 'Enquiry not found.');
+    res.json({ success: true, data: doc });
+  } catch (error) { sendError(res, error); }
+});
 
 router.patch('/:id/sent', requireAnyPermission(...MANAGE), transition('sent'));
 router.patch('/:id/close', requireAnyPermission(...MANAGE), transition('closed'));
